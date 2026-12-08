@@ -43,25 +43,32 @@ cd ~/Projects/jiuhe-tea && python3 -m http.server 8765 --bind 127.0.0.1
 （免費帳號的 Pages 要 public repo。這裡面只有店家公開資訊，沒有密碼或金鑰，可以公開。）
 
 ### 2. LINE 官方帳號
-店裡還沒有的話，先到 LINE 官方帳號管理後台（manager.line.biz）開一個，免費方案就夠用。
+店裡還沒有的話，到 LINE 官方帳號管理後台（manager.line.biz）或「LINE 官方帳號」App 開一個，免費方案就夠用。
+建議用店家自己的 LINE 帳號開，再把幫忙維護的人加成管理員，帳號才會一直是店的。
 到「設定 → 回應設定」把**聊天**打開，不然看不到客人傳來的訂單。
 
 ### 3. LINE Developers 建 LIFF
+LINE 現在建議新的 LIFF 做成 LINE MINI App，但 LINE Login channel 還是可以新增 LIFF（2026-12-08 查過官方文件）。
+這裡用 LINE Login channel，因為送出訂單用的 `liff.sendMessages()` 在 LIFF 裡的使用條件，官方文件有寫清楚。
+
 1. 到 developers.line.biz，用 LINE 帳號登入。
 2. 建一個 Provider（名稱填「究喝茶莊」）。
-3. 在 Provider 底下建 **LINE Login** channel（LIFF 只能加在 LINE Login channel，不能加在 Messaging API channel），App types 勾 Web app。
+3. 在 Provider 底下建 **LINE Login** channel（LIFF 不能加在 Messaging API channel），App types 勾 Web app。
 4. 在 channel 的「LIFF」分頁按 Add：
+   - LIFF app name：例如「究喝茶莊訂購」（名稱不能有「LINE」字樣）
    - Size：**Full**
-   - Endpoint URL：第 1 步拿到的 GitHub Pages 網址
-   - Scopes：勾 **profile** 和 **chat_message.write**（沒勾 chat_message.write 就沒辦法送出訂單）
-   - Bot link feature：On（Normal）
+   - Endpoint URL：第 1 步拿到的 GitHub Pages 網址（要 https）
+   - Scopes：勾 **profile** 和 **chat_message.write**。chat_message.write 有時要按 **View all** 才會出現；沒勾就沒辦法送出訂單
+   - Add friend option：**Off**（客人本來就是從官方帳號點進來的，不需要）
 5. 複製 LIFF ID，填進 `js/config.js` 的 `LIFF_ID`。
-6. 把 channel 從 **Developing 改成 Published**。沒改的話，只有管理員和測試人員打得開。
 
-### 4. 接回官方帳號
+channel 剛建好是 **Developing**，只有管理員和測試人員打得開。先不要改，等第 4 步測過再公開。
+
+### 4. 接回官方帳號、測試、公開
 1. 把官方帳號的 Basic ID（@ 開頭）填進 `js/config.js` 的 `OA_BASIC_ID`。
 2. 在官方帳號後台的「圖文選單」新增一個按鈕，連結設成 `https://liff.line.me/<LIFF ID>`。
-3. 推上 GitHub，用自己的手機從官方帳號聊天室點圖文選單，實際下一張測試訂單。
+3. 推上 GitHub，用 channel 管理員的手機從官方帳號聊天室點圖文選單，實際下一張測試訂單。
+4. 店家 App 收得到之後，再把 LINE Login channel 從 **Developing 改成 Published**，一般客人才打得開。**改成 Published 就不能改回 Developing。**
 
 ## 上線前檢查
 
