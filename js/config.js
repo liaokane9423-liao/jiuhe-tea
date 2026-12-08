@@ -1,0 +1,38 @@
+/* 店家設定：上線前要改的東西都在這個檔案和 products.js，app.js 不用動。 */
+window.SHOP_CONFIG = {
+  // LINE Developers → LINE Login channel → LIFF 分頁拿到的 LIFF ID（長得像 2001234567-AbCdEfGh）。
+  // 留空 = 預覽模式：網頁照常操作，但按送出只會顯示訊息內容，不會真的傳出去。
+  LIFF_ID: '',
+
+  // 官方帳號的 Basic ID（@ 開頭，例如 @123abcde），在 LINE 官方帳號管理後台的帳號設定裡。
+  // 用途：客人不是在 LINE 聊天室裡打開網頁、沒辦法直接送出時，改成「開啟聊天室並帶入訂單文字」。
+  // 留空的話，那種情況就只提供「複製訂單內容」。
+  OA_BASIC_ID: '',
+
+  shopName: '究喝茶莊',
+  tagline: '小港漢民路 · 台灣茶葉專賣',
+  address: '高雄市小港區漢民路 120-1 號',
+  phone: '07-803-2018',
+
+  // 取貨方式。payments 是這種取貨方式可以選的付款方式（對應下面 paymentOptions 的 key）。
+  // needsAddress: true 會多出「寄送地址」欄位。note 會顯示在選項下面。
+  pickupOptions: [
+    { id: 'store', label: '到店自取', payments: ['cash', 'transfer'] },
+    {
+      id: 'delivery',
+      label: '宅配到府',
+      needsAddress: true,
+      payments: ['transfer', 'cod'],
+      note: '運費由店家在 LINE 回覆確認。',
+    },
+  ],
+
+  paymentOptions: {
+    cash: '到店付款',
+    transfer: '銀行轉帳',
+    cod: '貨到付款',
+  },
+
+  // 合理性上限：避免手滑按出 999 份，也讓 LINE 訊息不會超過 5000 字上限。
+  limits: { maxQty: 20, noteMax: 200, addressMax: 100 },
+};

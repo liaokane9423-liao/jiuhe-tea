@@ -1,0 +1,303 @@
+/* 究喝茶莊 LIFF 訂購頁
+ * 設計主軸「審評桌」：比賽茶評鑑時，一排白瓷碗擺在桌上看茶湯顏色。
+ * 每款茶都是一只俯視的白瓷碗，列表依茶湯由淡到濃排，左邊那條漸層線就是整排的茶湯色。
+ */
+:root {
+  --table: #EDF0EB;      /* 審評桌：偏冷的淺灰綠，讓白瓷碗浮出來 */
+  --bowl: #FFFFFF;
+  --leaf: #1F2A1C;       /* 乾茶葉的墨綠，主要文字 */
+  --stem: #5B6655;       /* 次要文字（對 --table 對比 5:1 以上） */
+  --rule: #D3D9CF;
+  --amber: #A8701A;      /* 中焙茶湯色：焦點框、數量標記 */
+  --line-green: #079A43; /* 只用在「用 LINE 傳送」：比 LINE 官方綠深一點，白字才看得清楚 */
+  --font-kai: "LXGW WenKai TC", "BiauKai", "DFKai-SB", serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+  --font-mono: "DM Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--table);
+  color: var(--leaf);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 1.6;
+}
+body.sheet-open { overflow: hidden; }
+:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+.num { font-family: var(--font-mono); font-feature-settings: "tnum"; }
+
+.wrap { max-width: 560px; margin: 0 auto; padding: 0 20px; }
+
+/* ---------- 抬頭 ---------- */
+.masthead { padding: 44px 0 20px; }
+.shop-name {
+  margin: 0;
+  font-family: var(--font-kai);
+  font-weight: 700;
+  font-size: clamp(2.75rem, 13vw, 3.5rem);
+  line-height: 1.05;
+  letter-spacing: 0.14em;
+}
+.tagline { margin: 10px 0 0; font-size: 0.875rem; letter-spacing: 0.08em; color: var(--stem); }
+.lead { margin: 20px 0 0; max-width: 22em; }
+.sample-note {
+  margin: 16px 0 0;
+  padding: 8px 12px;
+  border: 1px dashed var(--amber);
+  border-radius: 8px;
+  font-size: 0.8125rem;
+  color: var(--leaf);
+}
+
+/* ---------- 審評桌：茶葉列表 ---------- */
+.list-title {
+  margin: 12px 0 4px;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  letter-spacing: 0.2em;
+  color: var(--stem);
+}
+.list-title span { margin-left: 8px; letter-spacing: 0.04em; font-weight: 400; }
+.tea-list { position: relative; list-style: none; margin: 0; padding: 0; }
+.tea-list::before {
+  /* 整排茶湯色的漸層線，穿過每只碗的中心 */
+  content: "";
+  position: absolute;
+  left: 31px;
+  top: 44px;
+  bottom: 44px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--ramp, var(--rule));
+  opacity: 0.7;
+}
+.tea-row {
+  display: grid;
+  grid-template-columns: 64px 1fr auto;
+  align-items: center;
+  gap: 16px;
+  width: 100%;
+  padding: 12px 0;
+  border: 0;
+  border-bottom: 1px solid var(--rule);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.tea-list li:last-child .tea-row { border-bottom: 0; }
+.tea-row:active .bowl { transform: scale(0.96); }
+
+.bowl {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  background: var(--bowl);
+  box-shadow:
+    inset 0 0 0 1px rgba(31, 42, 28, 0.05),
+    inset 0 -3px 6px rgba(31, 42, 28, 0.06),
+    0 6px 14px -6px rgba(31, 42, 28, 0.4);
+  transition: transform 0.15s ease;
+}
+.liquor {
+  width: 72%;
+  height: 72%;
+  border-radius: 50%;
+  background: var(--c);
+  background: radial-gradient(circle at 36% 30%,
+    color-mix(in srgb, var(--c) 50%, #fff) 0 10%,
+    var(--c) 46%,
+    color-mix(in srgb, var(--c) 78%, #000) 100%);
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.2);
+}
+.tea-row .liquor {
+  /* 進場時一碗一碗「倒茶」 */
+  animation: pour 0.7s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  animation-delay: calc(var(--i, 0) * 80ms + 150ms);
+}
+@keyframes pour { from { transform: scale(0.15); opacity: 0; } }
+.badge {
+  position: absolute;
+  top: -4px;
+  right: -6px;
+  min-width: 26px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--amber);
+  color: #fff;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.5;
+  text-align: center;
+}
+.tea-info { display: flex; flex-direction: column; min-width: 0; }
+.tea-name { font-family: var(--font-kai); font-weight: 700; font-size: 1.375rem; line-height: 1.3; }
+.tea-meta { font-size: 0.8125rem; color: var(--stem); }
+.tea-price { display: flex; flex-direction: column; align-items: flex-end; }
+.tea-price .unit { font-size: 0.75rem; color: var(--stem); }
+.tea-price .num { font-size: 1rem; }
+
+/* ---------- 頁尾 ---------- */
+.shop-foot {
+  margin-top: 32px;
+  padding: 20px 0 128px; /* 留位置給底部訂單列 */
+  border-top: 1px solid var(--rule);
+  font-size: 0.8125rem;
+  color: var(--stem);
+}
+.shop-foot p { margin: 0 0 4px; }
+.shop-foot a { color: inherit; }
+.mode-note { margin-top: 12px !important; color: var(--amber); }
+
+/* ---------- 底部訂單列 ---------- */
+.cart-bar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 20px calc(12px + env(safe-area-inset-bottom));
+  background: var(--leaf);
+  color: #F2F4F1;
+  transform: translateY(110%);
+  transition: transform 0.25s ease;
+}
+.cart-bar.is-visible { transform: none; }
+.cart-sum { margin: 0; display: flex; gap: 12px; align-items: baseline; }
+.cart-sum .num { font-size: 1.125rem; }
+@media (min-width: 600px) {
+  .cart-bar { left: 50%; right: auto; width: 560px; border-radius: 16px 16px 0 0; transform: translate(-50%, 110%); }
+  .cart-bar.is-visible { transform: translate(-50%, 0); }
+}
+
+/* ---------- 按鈕 ---------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 48px;
+  padding: 12px 20px;
+  border: 0;
+  border-radius: 12px;
+  font: inherit;
+  font-weight: 700;
+  text-decoration: none;
+  cursor: pointer;
+}
+.btn[disabled] { opacity: 0.6; cursor: progress; }
+.btn-dark { background: var(--leaf); color: #fff; }
+.btn-light { background: var(--table); color: var(--leaf); }
+.btn-line { width: 100%; background: var(--line-green); color: #fff; font-size: 1.1875rem; }
+.link { padding: 0; border: 0; background: none; color: var(--leaf); font: inherit; text-decoration: underline; cursor: pointer; }
+
+/* ---------- 面板（從下方滑出） ---------- */
+dialog.sheet {
+  width: 100%;
+  max-width: 560px;
+  max-height: 92dvh;
+  margin: auto auto 0;
+  padding: 0;
+  border: 0;
+  border-radius: 20px 20px 0 0;
+  background: var(--bowl);
+  color: var(--leaf);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+dialog.sheet[open] { animation: sheet-up 0.28s cubic-bezier(0.2, 0.8, 0.2, 1); }
+dialog.sheet::backdrop { background: rgba(31, 42, 28, 0.45); }
+@keyframes sheet-up { from { transform: translateY(40px); opacity: 0; } }
+.sheet-inner { padding: 8px 20px calc(24px + env(safe-area-inset-bottom)); }
+.sheet-head { display: flex; align-items: center; justify-content: space-between; min-height: 48px; }
+.sheet-head h2 { margin: 0; font-family: var(--font-kai); font-size: 1.5rem; }
+.close { min-height: 44px; padding: 0 4px; border: 0; background: none; color: var(--stem); font: inherit; cursor: pointer; }
+
+.tea-hero { display: flex; align-items: center; gap: 20px; margin: 4px 0 12px; }
+.bowl-lg { width: 104px; height: 104px; flex: none; }
+.tea-title { margin: 0; font-family: var(--font-kai); font-size: 2rem; line-height: 1.2; }
+.tea-facts { margin: 4px 0 0; font-size: 0.875rem; color: var(--stem); }
+.tea-desc { margin: 0 0 20px; }
+
+/* ---------- 表單 ---------- */
+.field { display: block; margin: 0 0 18px; padding: 0; border: 0; min-width: 0; }
+.field-label { display: block; margin-bottom: 6px; padding: 0; font-size: 0.875rem; font-weight: 600; }
+.field input, .field textarea, .result-text {
+  width: 100%;
+  padding: 12px 14px;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: #fff;
+  color: var(--leaf);
+  font: inherit;
+  font-size: 16px; /* 小於 16px iOS 會自動放大畫面 */
+}
+.field textarea { resize: vertical; }
+.hint { margin: 8px 0 0; font-size: 0.8125rem; color: var(--stem); }
+.form-error { margin: 0 0 12px; padding: 10px 12px; border-radius: 10px; background: #FBEDEA; color: #8A2A1B; font-size: 0.9375rem; }
+
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip { position: relative; }
+.chip input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.chip span {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-height: 44px;
+  padding: 10px 16px;
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+  background: #fff;
+  font-size: 0.9375rem;
+}
+.chip em { font-style: normal; font-family: var(--font-mono); font-size: 0.875rem; opacity: 0.8; }
+.chip input:checked + span { border-color: var(--leaf); background: var(--leaf); color: #fff; }
+.chip input:focus-visible + span { outline: 2px solid var(--amber); outline-offset: 2px; }
+
+.add-row { display: flex; gap: 12px; align-items: center; }
+.add-row .btn { flex: 1; }
+.stepper { display: inline-flex; align-items: center; border: 1px solid var(--rule); border-radius: 12px; }
+.stepper button { width: 44px; height: 46px; border: 0; background: none; color: var(--leaf); font-size: 1.25rem; cursor: pointer; }
+.stepper output { min-width: 28px; text-align: center; }
+.stepper-sm button { width: 36px; height: 36px; font-size: 1.0625rem; }
+.stepper-sm output { min-width: 22px; font-size: 0.9375rem; }
+
+/* ---------- 訂單面板 ---------- */
+.order-items { list-style: none; margin: 0; padding: 0; }
+.order-item {
+  display: grid;
+  grid-template-columns: 40px 1fr auto;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--rule);
+}
+.bowl-sm { width: 40px; height: 40px; }
+.oi-name { font-family: var(--font-kai); font-weight: 700; font-size: 1.125rem; line-height: 1.3; }
+.oi-name small { display: block; font-family: var(--font-sans); font-weight: 400; font-size: 0.8125rem; color: var(--stem); }
+.oi-right { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.order-empty { margin: 24px 0; color: var(--stem); }
+.order-total { display: flex; justify-content: space-between; margin: 12px 0 24px; font-weight: 700; }
+.order-total .num { font-size: 1.25rem; }
+
+/* ---------- 結果面板 ---------- */
+.result-msg { margin: 0 0 16px; }
+.result-text { font-size: 0.875rem; line-height: 1.6; margin-bottom: 16px; }
+.result-actions { display: grid; gap: 10px; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}

@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>LIFF 假環境測試</title>
+<!-- 讀正式的 index.html，把 LINE SDK 換成假的 liff-mock.js 後整頁重畫。
+     這樣畫面只有一份來源，不用維護兩份 HTML。要用本機伺服器開（python3 -m http.server），不能直接雙擊。 -->
+<script>
+  fetch('../index.html')
+    .then((r) => r.text())
+    .then((html) => {
+      html = html
+        .replace('https://static.line-scdn.net/liff/edge/2/sdk.js', 'liff-mock.js')
+        .replace('<script defer src="js/app.js">', '<script src="mock-config.js"><\/script><script src="js/app.js">') // <\/ 不能省，不然會提早結束這段 script
+        .replace(/ defer /g, ' ')
+        // 加 ?t= 防快取：2026-12-08 實測瀏覽器會拿快取的舊 app.js，改完程式測到的還是舊版
+        .replace(/(src|href)="(js|css)\/([^"]+)"/g, (m, attr, dir, file) => `${attr}="../${dir}/${file}?t=${Date.now()}"`);
+      document.open();
+      document.write(html);
+      document.close();
+    });
+</script>

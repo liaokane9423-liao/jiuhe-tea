@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>究喝茶莊｜茶葉線上訂購</title>
+  <meta name="description" content="高雄小港究喝茶莊的茶葉線上訂購，挑好茶葉後訂單會傳到店家的 LINE。">
+  <meta name="theme-color" content="#EDF0EB">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=LXGW+WenKai+TC:wght@400;700&display=swap">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="masthead">
+      <h1 class="shop-name" id="shop-name">究喝茶莊</h1>
+      <p class="tagline" id="tagline"></p>
+      <p class="lead">挑好茶葉、選好取貨方式，訂單會直接傳到店裡的 LINE。</p>
+      <p class="sample-note" id="sample-note" hidden>目前是範例商品和價格，還不是店裡真正的品項。</p>
+    </header>
+
+    <main class="tasting" aria-labelledby="list-title">
+      <h2 class="list-title" id="list-title">茶葉 <span>依茶湯顏色，由淡到濃</span></h2>
+      <ul class="tea-list" id="tea-list"></ul>
+    </main>
+
+    <footer class="shop-foot">
+      <p id="shop-address"></p>
+      <p><a id="shop-phone" href="#"></a></p>
+      <p class="mode-note" id="mode-note" hidden></p>
+    </footer>
+  </div>
+
+  <div class="cart-bar" id="cart-bar" inert>
+    <p class="cart-sum" aria-live="polite"><span id="bar-count"></span><span class="num" id="bar-total"></span></p>
+    <button type="button" class="btn btn-light" id="open-order">看訂單</button>
+  </div>
+
+  <!-- 單一茶葉：選重量、數量 -->
+  <dialog class="sheet" id="tea-sheet" aria-labelledby="tea-sheet-title">
+    <div class="sheet-inner" id="tea-sheet-body"></div>
+  </dialog>
+
+  <!-- 訂單：品項 + 取貨資料 -->
+  <dialog class="sheet" id="order-sheet" aria-labelledby="order-title">
+    <div class="sheet-inner">
+      <header class="sheet-head">
+        <h2 id="order-title">你的訂單</h2>
+        <button type="button" class="close" data-close>關閉</button>
+      </header>
+      <ul class="order-items" id="order-items"></ul>
+      <p class="order-empty" id="order-empty" hidden>訂單裡還沒有茶葉。<button type="button" class="link" data-close>回去挑茶</button></p>
+      <p class="order-total" id="order-total-row"><span>茶葉合計</span><span class="num" id="order-total"></span></p>
+
+      <form id="order-form" novalidate>
+        <label class="field">
+          <span class="field-label">姓名</span>
+          <input name="name" autocomplete="name" maxlength="20" required>
+        </label>
+        <label class="field">
+          <span class="field-label">聯絡電話</span>
+          <input name="phone" type="tel" inputmode="tel" autocomplete="tel" maxlength="15" placeholder="0912345678" required>
+        </label>
+        <fieldset class="field">
+          <legend class="field-label">取貨方式</legend>
+          <div class="chips" id="pickup-options"></div>
+          <p class="hint" id="pickup-note" hidden></p>
+        </fieldset>
+        <label class="field" id="address-field" hidden>
+          <span class="field-label">寄送地址</span>
+          <input name="address" autocomplete="street-address" maxlength="100">
+        </label>
+        <fieldset class="field">
+          <legend class="field-label">付款方式</legend>
+          <div class="chips" id="payment-options"></div>
+        </fieldset>
+        <label class="field">
+          <span class="field-label">備註（選填）</span>
+          <textarea name="note" rows="2" maxlength="200" placeholder="例如：想下午三點後取貨"></textarea>
+        </label>
+        <p class="form-error" id="form-error" role="alert" hidden></p>
+        <button type="submit" class="btn btn-line" id="submit-order">用 LINE 傳送訂單</button>
+        <p class="hint">送出後，店家會在聊天室回覆確認金額和取貨時間。</p>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- 送出結果：成功／預覽／沒辦法直接送出時的退路 -->
+  <dialog class="sheet" id="result-sheet" aria-labelledby="result-title">
+    <div class="sheet-inner">
+      <header class="sheet-head">
+        <h2 id="result-title"></h2>
+        <button type="button" class="close" data-close>關閉</button>
+      </header>
+      <p class="result-msg" id="result-msg"></p>
+      <textarea class="result-text" id="result-text" readonly rows="11" hidden></textarea>
+      <div class="result-actions" id="result-actions"></div>
+    </div>
+  </dialog>
+
+  <!-- defer：照順序執行，但不擋畫面。LINE SDK 載不到也不影響其他三支（app.js 會改走退路） -->
+  <script defer src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+  <script defer src="js/config.js"></script>
+  <script defer src="js/products.js"></script>
+  <script defer src="js/app.js"></script>
+</body>
+</html>
