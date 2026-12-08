@@ -2,7 +2,10 @@
 window.SHOP_CONFIG = {
   // LINE Developers → LINE Login channel → LIFF 分頁拿到的 LIFF ID（長得像 2001234567-AbCdEfGh）。
   // 留空 = 預覽模式：網頁照常操作，但按送出只會顯示訊息內容，不會真的傳出去。
-  LIFF_ID: '',
+  // 填了之後：從 LINE 聊天室打開 https://liff.line.me/<LIFF ID> 才能直接送出；
+  // 在 LINE 以外打開（一般瀏覽器、LINE 內建瀏覽器）不會要求登入，送出時改用複製／開啟聊天室。
+  // 2026-12-09 建好：Provider「究喝茶莊」→ LINE Login channel「究喝茶莊」→ LIFF「究喝茶莊訂購」。
+  LIFF_ID: '2013072331-6jA0VJF6',
 
   // 官方帳號的 Basic ID（@ 開頭，例如 @123abcde），在 LINE 官方帳號管理後台的帳號設定裡。
   // 用途：客人不是在 LINE 聊天室裡打開網頁、沒辦法直接送出時，改成「開啟聊天室並帶入訂單文字」。

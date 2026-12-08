@@ -10,8 +10,9 @@
   const BY_ID = new Map(PRODUCTS.map((p) => [p.id, p]));
   const CART_KEY = 'jiuhe-cart-v1';
   const MAX_QTY = CFG.limits.maxQty;
-  // sendMessages 只能在這些聊天室情境用（LINE 官方文件）；從官方帳號圖文選單打開是 utou。
-  const SEND_CONTEXTS = ['utou', 'group', 'room', 'square_chat'];
+  // sendMessages 只能在這些聊天室情境用；從官方帳號聊天室或圖文選單打開是 utou。
+  // 2026-12-09 對過官方文件：只列一對一、群組、多人聊天（utou／group／room），沒有 square_chat（社群），照文件拿掉。
+  const SEND_CONTEXTS = ['utou', 'group', 'room'];
 
   const state = { cart: loadCart(), mode: 'demo', canSend: false, profile: null, initError: '', sending: false };
 
@@ -364,8 +365,15 @@
   async function initLiff() {
     if (!CFG.LIFF_ID) { state.mode = 'demo'; return; }
     if (!window.liff) { state.mode = 'error'; state.initError = 'LINE SDK 沒有載入'; return; }
+    // 只在 LINE 的 LIFF 瀏覽器裡初始化。2026-12-09 查官方文件：isInClient() 可以在 init 之前呼叫，
+    // 一般瀏覽器和 LINE 內建瀏覽器（在聊天室點一般網址打開的）都回 false。
+    // 為什麼 LINE 外不初始化、不登入：原本 init 帶 withLoginOnExternalBrowser: true，LINE 外打開會被強制導去 LINE 登入，
+    // channel 還在 Developing 時，非管理員（例如老闆）會卡在登入失敗。就算公開了，LINE 外登入也只多拿到名字，
+    // sendMessages 照樣不能用（只能在 LIFF 瀏覽器），所以直接走複製／開啟聊天室。不要再把強制登入加回去。
+    if (!window.liff.isInClient()) { state.mode = 'outside'; return; }
     try {
-      await withTimeout(window.liff.init({ liffId: CFG.LIFF_ID, withLoginOnExternalBrowser: true }), 10000);
+      // LIFF 瀏覽器裡 init 會自動登入（官方文件：liff.login() 在 LIFF 瀏覽器不能用，init 時會自動執行）
+      await withTimeout(window.liff.init({ liffId: CFG.LIFF_ID }), 10000);
     } catch (ex) {
       console.error('[jiuhe] liff.init 失敗', ex);
       state.mode = 'error';
@@ -382,6 +390,7 @@
   function renderModeNote() {
     const note = {
       demo: '預覽模式：還沒接上 LINE，送出只會顯示訊息內容。',
+      outside: '不是從 LINE 聊天室打開的，送出時會改用複製。',
       error: `沒有連上 LINE（${state.initError}），送出時會改用複製。`,
       liff: state.canSend ? '' : '不是從 LINE 聊天室打開的，送出時會改用複製。',
     }[state.mode];

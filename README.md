@@ -3,7 +3,7 @@
 客人在 LINE 官方帳號點圖文選單 → 打開這個網頁（LIFF）→ 挑茶葉、填取貨資料 → 按「用 LINE 傳送訂單」，
 訂單會以**客人自己的名義**傳到官方帳號聊天室，店家在「LINE 官方帳號」App 裡就看得到，再回覆確認金額和取貨時間。
 
-線上預覽：https://liaokane9423-liao.github.io/jiuhe-tea/ （範例商品資料；還沒接 LINE，按送出只會顯示店家會收到的訊息，不會真的下單）
+線上預覽：https://liaokane9423-liao.github.io/jiuhe-tea/ （範例商品資料。用一般瀏覽器打開時，按送出會改成複製訂單內容，不會真的下單）
 
 - 不用後端、不用資料庫，純 HTML/CSS/JS，放 GitHub Pages 就能跑。
 - 訂單是客人傳給店家的訊息，**應該不會**佔到官方帳號的免費訊息額度（額度只算店家主動發出的推播；上線後可以在官方帳號後台的用量頁面確認一次）。
@@ -21,20 +21,24 @@
 ## 本機預覽
 
 ```bash
-cd ~/Projects/jiuhe-tea && python3 -m http.server 8765 --bind 127.0.0.1
+cd ~/Projects/jiuhe-tea && python3 -m http.server 8766 --bind 127.0.0.1
 ```
 
-打開 http://127.0.0.1:8765/ 。`LIFF_ID` 還空著時是「預覽模式」：可以照常點，按送出只會顯示店家會收到的訊息，不會真的傳出去。
+打開 http://127.0.0.1:8766/ 。在電腦瀏覽器打開不是 LINE 的 LIFF 瀏覽器，所以不會要求登入，按送出會改成「複製訂單內容」。
+（`LIFF_ID` 空著時是「預覽模式」：按送出只會顯示店家會收到的訊息。）
 
 ## 測試送出流程（不用真的接 LINE）
 
 同樣開著上面的伺服器，打開：
 
-- http://127.0.0.1:8765/tests/liff-mock.html：模擬送出成功，訂單清空，出現「回到聊天室」
-- http://127.0.0.1:8765/tests/liff-mock.html?fail=1：模擬 LINE 回傳錯誤，訂單要保留，給「複製／開啟聊天室」
-- http://127.0.0.1:8765/tests/liff-mock.html?ctx=external：模擬不是在聊天室裡打開，改用複製
+- http://127.0.0.1:8766/tests/liff-mock.html：模擬從聊天室打開、送出成功，訂單清空，出現「回到聊天室」
+- http://127.0.0.1:8766/tests/liff-mock.html?fail=1：模擬 LINE 回傳錯誤，訂單要保留，給「複製／開啟聊天室」
+- http://127.0.0.1:8766/tests/liff-mock.html?ctx=external：模擬在 LINE 裡打開、但不是從聊天室打開，改用複製
+- http://127.0.0.1:8766/tests/liff-mock.html?browser=1：模擬一般瀏覽器或 LINE 內建瀏覽器，不初始化 LIFF、不登入，改用複製
 
-2026-12-08 已經測過上面三種情況，也測了連點三下只會送出一次。
+2026-12-08 測過前三種情況，也測了連點三下只會送出一次。
+2026-12-09 改成「LINE 外不登入」後四種都重測過（每種都連點三下，最多只送出一次），
+也用真的 LINE SDK（2.32.1）確認電腦瀏覽器打開不會被帶去登入。
 
 ## 上線步驟
 
@@ -49,6 +53,7 @@ cd ~/Projects/jiuhe-tea && python3 -m http.server 8765 --bind 127.0.0.1
 
 ### 3. LINE Developers 建 LIFF
 LINE 現在建議新的 LIFF 做成 LINE MINI App，但 LINE Login channel 還是可以新增 LIFF（2026-12-08 查過官方文件）。
+2026-12-09 LINE Developers Console 的 LIFF 分頁公告也寫：台灣要經 LINE 台灣核准才能建 MINI App，其他人繼續用 LIFF，現有和之後新建的 LIFF 都能繼續用。
 這裡用 LINE Login channel，因為送出訂單用的 `liff.sendMessages()` 在 LIFF 裡的使用條件，官方文件有寫清楚。
 
 1. 到 developers.line.biz，用 LINE 帳號登入。
@@ -58,17 +63,20 @@ LINE 現在建議新的 LIFF 做成 LINE MINI App，但 LINE Login channel 還�
    - LIFF app name：例如「究喝茶莊訂購」（名稱不能有「LINE」字樣）
    - Size：**Full**
    - Endpoint URL：第 1 步拿到的 GitHub Pages 網址（要 https）
-   - Scopes：勾 **profile** 和 **chat_message.write**。chat_message.write 有時要按 **View all** 才會出現；沒勾就沒辦法送出訂單
+   - Scopes：勾 **profile** 和 **chat_message.write**（openid 用不到）。chat_message.write 有時要按 **View all** 才會出現；
+     勾的時候會跳視窗說會關掉「縮小視窗」功能，按 Enable。沒勾就沒辦法送出訂單
    - Add friend option：**Off**（客人本來就是從官方帳號點進來的，不需要）
 5. 複製 LIFF ID，填進 `js/config.js` 的 `LIFF_ID`。
 
 channel 剛建好是 **Developing**，只有管理員和測試人員打得開。先不要改，等第 4 步測過再公開。
 
-### 4. 接回官方帳號、測試、公開
-1. 把官方帳號的 Basic ID（@ 開頭）填進 `js/config.js` 的 `OA_BASIC_ID`。
-2. 在官方帳號後台的「圖文選單」新增一個按鈕，連結設成 `https://liff.line.me/<LIFF ID>`。
-3. 推上 GitHub，用 channel 管理員的手機從官方帳號聊天室點圖文選單，實際下一張測試訂單。
-4. 店家 App 收得到之後，再把 LINE Login channel 從 **Developing 改成 Published**，一般客人才打得開。**改成 Published 就不能改回 Developing。**
+### 4. 測試、接回官方帳號、公開
+1. 推上 GitHub。channel 還是 Developing 時，只有管理員和測試人員打得開 LIFF；其他人用一般方式打開網址不受影響（不會要求登入）。
+2. 管理員用手機把 `https://liff.line.me/<LIFF ID>` 貼到自己跟家人的一對一聊天室，點開下一張測試訂單，訂單會傳到那個聊天室。
+3. 沒問題再貼到跟官方帳號的聊天室測一次，確認店家 App 收得到。先跟顧聊天室的人說這是測試。
+4. 把官方帳號的 Basic ID（@ 開頭）填進 `js/config.js` 的 `OA_BASIC_ID`：客人不是從聊天室打開時，可以一鍵開啟聊天室並帶入訂單。
+5. 都沒問題後，把 LINE Login channel 從 **Developing 改成 Published**，一般客人才打得開。**改成 Published 就不能改回 Developing。**
+6. 問過店家，再到官方帳號後台的「圖文選單」新增按鈕，連結設成 `https://liff.line.me/<LIFF ID>`。圖文選單所有好友都看得到，要在 Published 之後才加。
 
 ## 上線前檢查
 
