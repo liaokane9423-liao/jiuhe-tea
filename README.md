@@ -79,7 +79,7 @@ channel 剛建好是 **Developing**，只有管理員和測試人員打得開。
 1. 推上 GitHub。channel 還是 Developing 時，只有管理員和測試人員打得開 LIFF；其他人用一般方式打開網址不受影響（不會要求登入）。
 2. 管理員用手機把 `https://liff.line.me/<LIFF ID>` 貼到自己跟家人的一對一聊天室，點開下一張測試訂單，訂單會傳到那個聊天室。
 3. 沒問題再貼到跟官方帳號的聊天室測一次，確認店家 App 收得到文字訂單，也看看卡片在店家那邊顯示成什麼樣子。先跟顧聊天室的人說這是測試。
-4. 把官方帳號的 Basic ID（@ 開頭）填進 `js/config.js` 的 `OA_BASIC_ID`：客人不是從聊天室打開時，可以一鍵開啟聊天室並帶入訂單。
+4. 把官方帳號的 Basic ID（@ 開頭）填進 `js/config.js` 的 `OA_BASIC_ID`：客人不是從聊天室打開時，可以一鍵開啟聊天室並帶入訂單。（2026-12-09 已填）
 5. 都沒問題後，把 LINE Login channel 從 **Developing 改成 Published**，一般客人才打得開。**改成 Published 就不能改回 Developing。**
 6. 問過店家，再到官方帳號後台的「圖文選單」新增按鈕，連結設成 `https://liff.line.me/<LIFF ID>`。圖文選單所有好友都看得到，要在 Published 之後才加。
 
@@ -88,7 +88,7 @@ channel 剛建好是 **Developing**，只有管理員和測試人員打得開。
 - [x] `products.js` 換成店裡真的茶，`SAMPLE_DATA` 改成 `false`（2026-12-09）
 - [ ] 茶單上的加價購（禮盒）還沒放上網站，要先問家裡怎麼搭配
 - [ ] 取貨／付款方式跟家裡確認過（`config.js` 的 `pickupOptions`）
-- [ ] `LIFF_ID`、`OA_BASIC_ID` 都填了
+- [x] `LIFF_ID`、`OA_BASIC_ID` 都填了（2026-12-09；`OA_BASIC_ID` 是從店裡茶單上的加好友 QR code 讀到的）
 - [ ] LINE Login channel 已經是 Published
 - [ ] 用手機從聊天室實際送出一張，店家 App 收得到
 - [ ] 茶葉是食品，網路販售要有食品業者登錄。店裡應該已經有了，上線前再確認一次

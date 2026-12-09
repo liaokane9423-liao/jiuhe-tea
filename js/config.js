@@ -10,7 +10,8 @@ window.SHOP_CONFIG = {
   // 官方帳號的 Basic ID（@ 開頭，例如 @123abcde），在 LINE 官方帳號管理後台的帳號設定裡。
   // 用途：客人不是在 LINE 聊天室裡打開網頁、沒辦法直接送出時，改成「開啟聊天室並帶入訂單文字」。
   // 留空的話，那種情況就只提供「複製訂單內容」。
-  OA_BASIC_ID: '',
+  // 2026-12-09 從店裡茶單上的加好友 QR code 讀出來的（liff.line.me/…/?accountId=080qkuqv）。
+  OA_BASIC_ID: '@080qkuqv',
 
   shopName: '究喝茶莊',
   tagline: '小港漢民路 · 台灣茶葉專賣',
