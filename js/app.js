@@ -20,6 +20,9 @@
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const money = (n) => '$' + n.toLocaleString('zh-TW');
   const safeColor = (c) => (/^#[0-9a-f]{6}$/i.test(c) ? c : '#cccccc');
+  // 茶單上的代號（A、B…）放在名字前面：店家看訂單才分得出同名的茶（2026-12-09 的茶單 A、G、V 都叫福壽梨山茶）
+  const displayName = (p) => (p.code ? `${p.code} ${p.name}` : p.name);
+  const nameHtml = (p) => `${p.code ? `<span class="tea-code">${esc(p.code)}</span>` : ''}${esc(p.name)}${p.star ? '<span class="star">★</span>' : ''}`;
 
   /* ---------- 購物車（存在客人自己手機的 localStorage） ---------- */
   function loadCart() {
@@ -56,27 +59,39 @@
   function metaHtml(p) {
     const parts = [];
     if (p.altitude) parts.push(`海拔 <span class="num">${p.altitude.toLocaleString('zh-TW')}</span> m`);
-    parts.push(esc(p.roast));
+    if (p.ferment) parts.push(`發酵 ${esc(p.ferment)}`);
+    if (p.roast) parts.push(esc(p.roast));
     return parts.join(' · ');
   }
+  // 茶葉、茶包分兩區，各自依茶湯由淡到濃（products.js 的順序就是畫面順序）
   function renderList() {
-    const ul = $('#tea-list');
+    // 找不到茶包區 = 手機拿到快取裡的舊 index.html、配上新的 app.js（GitHub Pages 快取 10 分鐘）。
+    // 2026-12-09 本機測試頁就遇到過，整頁當掉、連 LIFF 都沒初始化。這時茶包跟茶葉放一起，不要讓頁面壞掉。
+    const bagList = $('#bag-list');
+    const bags = bagList ? PRODUCTS.filter((p) => p.group === 'bag') : [];
+    fillList($('#tea-list'), PRODUCTS.filter((p) => !bags.includes(p)));
+    if (bagList) {
+      fillList(bagList, bags);
+      $('#bag-section').hidden = bags.length === 0;
+    }
+  }
+  function fillList(ul, items) {
     ul.innerHTML = '';
-    ul.style.setProperty('--ramp', `linear-gradient(${PRODUCTS.map((p) => safeColor(p.liquor)).join(',')})`);
-    PRODUCTS.forEach((p, i) => {
+    ul.style.setProperty('--ramp', `linear-gradient(${items.map((p) => safeColor(p.liquor)).join(',')})`);
+    items.forEach((p, i) => {
       const li = document.createElement('li');
       li.innerHTML = `
         <button type="button" class="tea-row" data-id="${esc(p.id)}">
           <span class="bowl" aria-hidden="true"><span class="liquor"></span><span class="badge" hidden></span></span>
           <span class="tea-info">
-            <span class="tea-name">${esc(p.name)}</span>
+            <span class="tea-name">${nameHtml(p)}</span>
             <span class="tea-meta">${metaHtml(p)}</span>
           </span>
           <span class="tea-price"><span class="unit">${esc(p.variants[0].label)}</span><span class="num">${money(p.variants[0].price)}</span></span>
         </button>`;
       const btn = li.firstElementChild;
       btn.style.setProperty('--c', safeColor(p.liquor));
-      btn.style.setProperty('--i', i);
+      btn.style.setProperty('--i', Math.min(i, 10)); // 倒茶動畫一碗接一碗；茶有 21 款，後面的不要等太久
       btn.addEventListener('click', () => openTea(p.id));
       ul.appendChild(li);
     });
@@ -86,19 +101,20 @@
   function openTea(id) {
     const p = BY_ID.get(id);
     let qty = 1;
+    const facts = [p.origin ? esc(p.origin) : '', metaHtml(p)].filter(Boolean).join(' · ');
     const body = $('#tea-sheet-body');
     body.innerHTML = `
       <header class="sheet-head"><span></span><button type="button" class="close" data-close>關閉</button></header>
       <div class="tea-hero">
         <span class="bowl bowl-lg" aria-hidden="true"><span class="liquor"></span></span>
         <div>
-          <h2 class="tea-title" id="tea-sheet-title">${esc(p.name)}</h2>
-          <p class="tea-facts">${esc(p.origin)} · ${metaHtml(p)}</p>
+          <h2 class="tea-title" id="tea-sheet-title">${nameHtml(p)}</h2>
+          ${facts ? `<p class="tea-facts">${facts}</p>` : ''}
         </div>
       </div>
-      <p class="tea-desc">${esc(p.desc)}</p>
+      ${p.desc ? `<p class="tea-desc">${esc(p.desc)}</p>` : ''}
       <fieldset class="field">
-        <legend class="field-label">重量</legend>
+        <legend class="field-label">規格</legend>
         <div class="chips">${p.variants.map((x, i) => `
           <label class="chip"><input type="radio" name="variant" value="${i}"${i === 0 ? ' checked' : ''}><span>${esc(x.label)}<em>${money(x.price)}</em></span></label>`).join('')}
         </div>
@@ -160,10 +176,10 @@
       li.style.setProperty('--c', safeColor(p.liquor));
       li.innerHTML = `
         <span class="bowl bowl-sm" aria-hidden="true"><span class="liquor"></span></span>
-        <span class="oi-name">${esc(p.name)}<small>${esc(va.label)}</small></span>
+        <span class="oi-name">${esc(displayName(p))}<small>${esc(va.label)}</small></span>
         <span class="oi-right">
           <span class="num">${money(lineTotal(it))}</span>
-          <span class="stepper stepper-sm" role="group" aria-label="${esc(p.name)} 數量">
+          <span class="stepper stepper-sm" role="group" aria-label="${esc(displayName(p))} 數量">
             <button type="button" data-idx="${idx}" data-step="-1" aria-label="減少一份">−</button>
             <output class="num">${it.qty}</output>
             <button type="button" data-idx="${idx}" data-step="1" aria-label="增加一份">＋</button>
@@ -254,7 +270,7 @@
     lines.push(`付款：${CFG.paymentOptions[d.payment]}`, '────────');
     state.cart.forEach((it) => {
       const p = BY_ID.get(it.id);
-      lines.push(`${p.name} ${p.variants[it.v].label} ×${it.qty}　${money(lineTotal(it))}`);
+      lines.push(`${displayName(p)} ${p.variants[it.v].label} ×${it.qty}　${money(lineTotal(it))}`);
     });
     lines.push('────────', `茶葉合計：${money(cartTotal())}`);
     if (d.pickup.needsAddress) lines.push('（運費另計，等店家回覆）');
@@ -289,7 +305,7 @@
       return fBox('horizontal', [
         fBowl(p.liquor),
         fBox('vertical', [
-          fText(p.name, { weight: 'bold', wrap: true }),
+          fText(displayName(p), { weight: 'bold', wrap: true }),
           fText(`${p.variants[it.v].label} ×${it.qty}`, { size: 'xs', color: CARD_COLOR.stem }),
         ], { flex: 1 }),
         fText(money(lineTotal(it)), { flex: 0, align: 'end' }),

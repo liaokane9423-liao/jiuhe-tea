@@ -141,8 +141,27 @@ body.sheet-open { overflow: hidden; }
   text-align: center;
 }
 .tea-info { display: flex; flex-direction: column; min-width: 0; }
-.tea-name { font-family: var(--font-kai); font-weight: 700; font-size: 1.375rem; line-height: 1.3; }
+/* text-wrap: balance：長名字（阿里山比賽級熟茶）換行時兩行平均，不會只剩一個字掉下去。不支援的瀏覽器照舊換行 */
+.tea-name { font-family: var(--font-kai); font-weight: 700; font-size: 1.375rem; line-height: 1.3; text-wrap: balance; }
 .tea-meta { font-size: 0.8125rem; color: var(--stem); }
+/* 茶單上的代號（A、B…）：小方框，像茶單最左邊那欄，方便客人對照紙本茶單 */
+.tea-code {
+  display: inline-block;
+  min-width: 1.6em;
+  margin-right: 8px;
+  padding: 0 4px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.5;
+  text-align: center;
+  color: var(--stem);
+  vertical-align: 0.3em;
+}
+.star { margin-left: 4px; font-size: 0.8em; color: var(--amber); vertical-align: 0.15em; }
+.list-section { margin-top: 32px; }
 .tea-price { display: flex; flex-direction: column; align-items: flex-end; }
 .tea-price .unit { font-size: 0.75rem; color: var(--stem); }
 .tea-price .num { font-size: 1rem; }
@@ -228,7 +247,7 @@ dialog.sheet::backdrop { background: rgba(31, 42, 28, 0.45); }
 
 .tea-hero { display: flex; align-items: center; gap: 20px; margin: 4px 0 12px; }
 .bowl-lg { width: 104px; height: 104px; flex: none; }
-.tea-title { margin: 0; font-family: var(--font-kai); font-size: 2rem; line-height: 1.2; }
+.tea-title { margin: 0; font-family: var(--font-kai); font-size: 2rem; line-height: 1.2; text-wrap: balance; }
 .tea-facts { margin: 4px 0 0; font-size: 0.875rem; color: var(--stem); }
 .tea-desc { margin: 0 0 20px; }
 
@@ -286,7 +305,7 @@ dialog.sheet::backdrop { background: rgba(31, 42, 28, 0.45); }
   border-bottom: 1px solid var(--rule);
 }
 .bowl-sm { width: 40px; height: 40px; }
-.oi-name { font-family: var(--font-kai); font-weight: 700; font-size: 1.125rem; line-height: 1.3; }
+.oi-name { font-family: var(--font-kai); font-weight: 700; font-size: 1.125rem; line-height: 1.3; text-wrap: balance; }
 .oi-name small { display: block; font-family: var(--font-sans); font-weight: 400; font-size: 0.8125rem; color: var(--stem); }
 .oi-right { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
 .order-empty { margin: 24px 0; color: var(--stem); }

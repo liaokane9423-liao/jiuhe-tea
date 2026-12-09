@@ -3,7 +3,7 @@
 客人在 LINE 官方帳號點圖文選單 → 打開這個網頁（LIFF）→ 挑茶葉、填取貨資料 → 按「用 LINE 傳送訂單」，
 訂單會以**客人自己的名義**傳到官方帳號聊天室（一則文字、一張訂單卡片），店家在「LINE 官方帳號」App 裡就看得到，再回覆確認金額和取貨時間。
 
-線上預覽：https://liaokane9423-liao.github.io/jiuhe-tea/ （範例商品資料。用一般瀏覽器打開時，按送出會改成複製訂單內容，不會真的下單）
+線上預覽：https://liaokane9423-liao.github.io/jiuhe-tea/ （商品是 2026-12-09 店裡的茶單。用一般瀏覽器打開時，按送出會改成複製訂單內容，不會真的下單）
 
 - 不用後端、不用資料庫，純 HTML/CSS/JS，放 GitHub Pages 就能跑。
 - 訂單是客人傳給店家的訊息，**應該不會**佔到官方帳號的免費訊息額度（額度只算店家主動發出的推播；上線後可以在官方帳號後台的用量頁面確認一次）。
@@ -14,7 +14,7 @@
 | 檔案 | 用途 | 上線前要改嗎 |
 |---|---|---|
 | `js/config.js` | LIFF ID、官方帳號 ID、店家資訊、取貨／付款方式 | **要**（LIFF ID、官方帳號 ID） |
-| `js/products.js` | 茶葉品項、價格、茶湯顏色 | **要**（目前是範例資料） |
+| `js/products.js` | 茶葉、茶包的品項、價格、茶湯顏色 | 茶單有變才改（2026-12-09 照店裡茶單填好） |
 | `js/app.js` | 主程式 | 不用 |
 | `css/style.css` | 樣式 | 不用 |
 | `tests/` | 用假 LINE 環境測送出流程 | 不用（不會影響正式網頁） |
@@ -43,6 +43,7 @@ cd ~/Projects/jiuhe-tea && python3 -m http.server 8766 --bind 127.0.0.1
 也用真的 LINE SDK（2.32.1）確認電腦瀏覽器打開不會被帶去登入。
 2026-12-09 加了訂單卡片後重測：成功、只有卡片被退件、整個失敗（文字送失敗就不送卡片，訂單保留）、LINE 外打開，都照預期。
 卡片的 JSON 貼到 LINE 官方的 Flex Message Simulator（developers.line.biz/flex-simulator）檢查過，格式正確、畫得出來。
+2026-12-09 換成店裡茶單（21 款茶＋3 款茶包）後重測下單：代號有寫進訂單文字和卡片；也測了手機拿到快取的舊 index.html、配新 app.js 時頁面不會壞。
 
 ## 上線步驟
 
@@ -84,7 +85,8 @@ channel 剛建好是 **Developing**，只有管理員和測試人員打得開。
 
 ## 上線前檢查
 
-- [ ] `products.js` 換成店裡真的茶，`SAMPLE_DATA` 改成 `false`
+- [x] `products.js` 換成店裡真的茶，`SAMPLE_DATA` 改成 `false`（2026-12-09）
+- [ ] 茶單上的加價購（禮盒）還沒放上網站，要先問家裡怎麼搭配
 - [ ] 取貨／付款方式跟家裡確認過（`config.js` 的 `pickupOptions`）
 - [ ] `LIFF_ID`、`OA_BASIC_ID` 都填了
 - [ ] LINE Login channel 已經是 Published

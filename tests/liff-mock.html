@@ -4,7 +4,8 @@
 <!-- 讀正式的 index.html，把 LINE SDK 換成假的 liff-mock.js 後整頁重畫。
      這樣畫面只有一份來源，不用維護兩份 HTML。要用本機伺服器開（python3 -m http.server），不能直接雙擊。 -->
 <script>
-  fetch('../index.html')
+  // cache: 'no-store'：2026-12-09 測試頁拿到快取的舊 index.html（沒有茶包區），測到的不是現在的版本
+  fetch('../index.html', { cache: 'no-store' })
     .then((r) => r.text())
     .then((html) => {
       html = html

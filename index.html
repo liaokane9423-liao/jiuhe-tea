@@ -6,8 +6,9 @@
   <title>究喝茶莊｜茶葉線上訂購</title>
   <meta name="description" content="高雄小港究喝茶莊的茶葉線上訂購，挑好茶葉後訂單會傳到店家的 LINE。">
   <meta name="theme-color" content="#EDF0EB">
-  <!-- 現在是範例商品資料，先不讓搜尋引擎收錄。2026-12-08 放上 GitHub Pages 給店家看時加的；
-       換成真的商品、正式上線時再決定要不要拿掉。 -->
+  <!-- 先不讓搜尋引擎收錄。2026-12-08 放上 GitHub Pages 給店家看時加的（當時是範例商品）。
+       2026-12-09 換成店裡真的茶單，但還沒正式上線（channel 還是 Developing、圖文選單還沒加），先繼續擋；
+       正式上線時再決定要不要拿掉。 -->
   <meta name="robots" content="noindex">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -23,9 +24,16 @@
       <p class="sample-note" id="sample-note" hidden>目前是範例商品和價格，還不是店裡真正的品項。</p>
     </header>
 
-    <main class="tasting" aria-labelledby="list-title">
-      <h2 class="list-title" id="list-title">茶葉 <span>依茶湯顏色，由淡到濃</span></h2>
-      <ul class="tea-list" id="tea-list"></ul>
+    <main class="tasting">
+      <section aria-labelledby="list-title">
+        <h2 class="list-title" id="list-title">茶葉 <span>依茶湯顏色，由淡到濃</span></h2>
+        <ul class="tea-list" id="tea-list"></ul>
+      </section>
+      <!-- 茶包（products.js 裡 group: 'bag'），沒有茶包就整區藏起來 -->
+      <section class="list-section" id="bag-section" aria-labelledby="bag-title" hidden>
+        <h2 class="list-title" id="bag-title">茶包</h2>
+        <ul class="tea-list" id="bag-list"></ul>
+      </section>
     </main>
 
     <footer class="shop-foot">
