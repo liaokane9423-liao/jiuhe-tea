@@ -262,6 +262,81 @@
     return lines.join('\n');
   }
 
+  /* ---------- 訂單卡片（Flex Message） ----------
+   * 2026-12-09 Kane 實測後覺得訂單只有文字太陽春，改成送兩則：先文字、再卡片。
+   * 文字不能拿掉：LIFF 官方文件寫 liff.sendMessages() 送 Flex／範本訊息時 LINE 不會發 webhook（文字會），
+   * 店家後台怎麼顯示客人傳來的卡片也查不到說明。文字是訂單正本：店家一定看得到、能複製電話地址，之後要自動記帳也靠它。
+   * 卡片只負責好看：文字送成功就算下單成功；卡片做不出來或被 LINE 退件只記 log，不能讓客人以為沒下單。
+   * 兩則分兩次 sendMessages 送（不是一次傳兩則），卡片格式出錯才不會連文字一起被退件。
+   * 顏色照抄 css/style.css 的 :root，改配色兩邊都要改。
+   */
+  const CARD_COLOR = { leaf: '#1F2A1C', stem: '#5B6655', rule: '#D3D9CF', table: '#EDF0EB', bowl: '#FFFFFF' };
+  const fText = (text, opt) => Object.assign({ type: 'text', text: String(text), color: CARD_COLOR.leaf }, opt);
+  const fBox = (layout, contents, opt) => Object.assign({ type: 'box', layout, contents }, opt);
+  // 白瓷碗：白底細邊的圓，裡面盛茶湯色（跟網頁列表的碗同一個意思）
+  const fBowl = (liquor) => fBox('vertical', [fBox('vertical', [], { flex: 1, cornerRadius: '5px', backgroundColor: safeColor(liquor) })], {
+    flex: 0, width: '18px', height: '18px', cornerRadius: '9px', paddingAll: '3px',
+    backgroundColor: CARD_COLOR.bowl, borderColor: CARD_COLOR.rule, borderWidth: '1px',
+  });
+  const fInfo = (label, value) => fBox('baseline', [
+    fText(label, { flex: 0, size: 'sm', color: CARD_COLOR.stem }),
+    fText(value, { flex: 1, size: 'sm', wrap: true }),
+  ], { spacing: 'lg' });
+
+  function buildOrderCard(d) {
+    const items = state.cart.map((it) => {
+      const p = BY_ID.get(it.id);
+      return fBox('horizontal', [
+        fBowl(p.liquor),
+        fBox('vertical', [
+          fText(p.name, { weight: 'bold', wrap: true }),
+          fText(`${p.variants[it.v].label} ×${it.qty}`, { size: 'xs', color: CARD_COLOR.stem }),
+        ], { flex: 1 }),
+        fText(money(lineTotal(it)), { flex: 0, align: 'end' }),
+      ], { spacing: 'md', alignItems: 'center' });
+    });
+    // 這張訂單的茶湯色：一款一段、寬度照數量，呼應網頁列表左邊那條茶湯色線
+    const strip = fBox('horizontal', state.cart.map((it) => fBox('vertical', [], {
+      flex: it.qty, backgroundColor: safeColor(BY_ID.get(it.id).liquor),
+    })), { height: '6px', cornerRadius: '3px', margin: 'md' });
+    const info = [fInfo('姓名', d.name), fInfo('電話', d.phone), fInfo('取貨', d.pickup.label)];
+    if (d.pickup.needsAddress) info.push(fInfo('地址', d.address));
+    info.push(fInfo('付款', CFG.paymentOptions[d.payment]));
+    if (d.note) info.push(fInfo('備註', d.note));
+    const body = [
+      fBox('baseline', [
+        fText(CFG.shopName, { flex: 1, size: 'lg', weight: 'bold' }),
+        fText('線上訂單', { flex: 0, size: 'xs', color: CARD_COLOR.stem }),
+      ]),
+      strip,
+      ...items,
+      { type: 'separator', color: CARD_COLOR.rule },
+      fBox('horizontal', [
+        fText('茶葉合計', { flex: 1, size: 'sm', color: CARD_COLOR.stem }),
+        fText(money(cartTotal()), { flex: 0, size: 'xl', weight: 'bold' }),
+      ], { alignItems: 'center' }),
+    ];
+    if (d.pickup.needsAddress) body.push(fText('運費另計，等店家回覆', { size: 'xs', color: CARD_COLOR.stem, align: 'end', margin: 'sm' }));
+    body.push(fBox('vertical', info, { spacing: 'sm', paddingAll: '12px', cornerRadius: '8px', backgroundColor: CARD_COLOR.table }));
+    return {
+      type: 'flex',
+      altText: `${CFG.shopName}訂單：${d.name}，${cartCount()} 件，${money(cartTotal())}`, // 通知和聊天列表只顯示這行
+      contents: { type: 'bubble', body: fBox('vertical', body, { spacing: 'lg', paddingAll: '20px' }) },
+    };
+  }
+  function tryBuildOrderCard(d) {
+    try { return buildOrderCard(d); } catch (ex) { console.warn('[jiuhe] 訂單卡片做不出來，只送文字', ex); return null; }
+  }
+  async function sendOrderCard(card) {
+    if (!card) return;
+    try {
+      // 最多等 8 秒：這時訂單已經送到了，不要讓客人一直卡在「傳送中」
+      await withTimeout(window.liff.sendMessages([card]), 8000);
+    } catch (ex) {
+      console.warn('[jiuhe] 訂單卡片沒送出（文字訂單已經送到，不影響）', ex);
+    }
+  }
+
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     if (state.sending) return; // 防連點重複下單
@@ -282,12 +357,14 @@
       text = buildOrderText(d);
       if (state.mode === 'demo') { showResult('preview', text); return; }
       if (!state.canSend) { showResult('fallback', text); return; }
+      const card = tryBuildOrderCard(d); // 卡片要用購物車內容，一定要在清空之前做
       await window.liff.sendMessages([{ type: 'text', text }]);
-      // promise resolve 才算成功，這時才清空；失敗就保留，客人不用重挑
+      // 文字那則 resolve 才算下單成功，這時才清空；失敗就保留，客人不用重挑
       state.cart = [];
       saveCart();
       renderCart();
       form.elements.namedItem('note').value = '';
+      await sendOrderCard(card); // 卡片失敗不會丟錯（見 sendOrderCard），一定會走到「已傳送」
       showResult('sent', text);
     } catch (ex) {
       console.error('[jiuhe] sendMessages 失敗', ex);
