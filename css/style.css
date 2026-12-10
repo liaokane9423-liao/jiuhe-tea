@@ -178,6 +178,16 @@ body.sheet-open { overflow: hidden; }
 .shop-foot a { color: inherit; }
 .mode-note { margin-top: 12px !important; color: var(--amber); }
 
+/* ---------- 說明頁（privacy.html 隱私權政策） ---------- */
+.doc { padding-top: 32px; padding-bottom: 64px; }
+.doc h1 { margin: 12px 0 4px; font-family: var(--font-kai); font-size: 2rem; letter-spacing: 0.08em; }
+.doc h2 { margin: 28px 0 8px; font-size: 1rem; }
+.doc ul { margin: 0; padding-left: 1.2em; }
+.doc li { margin-bottom: 6px; }
+.doc a { color: var(--leaf); }
+.doc-back { margin: 0; font-size: 0.875rem; }
+.doc-meta { margin: 0 0 20px; font-size: 0.8125rem; color: var(--stem); }
+
 /* ---------- 底部訂單列 ---------- */
 .cart-bar {
   position: fixed;
