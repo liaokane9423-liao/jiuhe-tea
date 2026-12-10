@@ -17,7 +17,8 @@ window.SHOP_CONFIG = {
   // 後台（Google 試算表＋Apps Script）部署後拿到的「網頁應用程式」網址，長得像 https://script.google.com/macros/s/…/exec
   // 填了：茶單、加價購、取貨方式、公告從試算表讀；在 LINE 裡送出的訂單會記到試算表、有訂單編號。
   // 留空或讀不到：用下面和 products.js 的內建資料，跟沒有後台時一樣。部署步驟見 backend/README.md。
-  BACKEND_URL: '',
+  // 2026-12-10 部署（試算表「究喝茶莊 訂購後台」上的 Apps Script，Kane 的 Google 帳號）。改程式後要「管理部署作業 → 新版本」，網址才不變。
+  BACKEND_URL: 'https://script.google.com/macros/s/AKfycbw-uVDlDIAFrhHw6v-zbtaTL3xWmXqaBjLjn0J7AIGrN8amzmkBFFw8S1zPhPyuhQsF/exec',
 
   shopName: '究喝茶莊',
   tagline: '小港漢民路 · 台灣茶葉專賣',
