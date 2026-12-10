@@ -1,0 +1,162 @@
+/* 後台（backend/Code.gs）的純計算測試，不用連 Google。
+ * 跑法：node tests/backend.test.js
+ * Code.gs 是 Apps Script，這裡用 node 的 vm 把它載進來，只測不碰 Google 服務的函式。
+ */
+'use strict';
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const root = path.join(__dirname, '..');
+const ctx = vm.createContext({ console });
+vm.runInContext(fs.readFileSync(path.join(root, 'backend/Code.gs'), 'utf8'), ctx);
+const run = (expr) => vm.runInContext(expr, ctx);
+const buildCatalog = run('buildCatalog');
+const priceOrder = run('priceOrder');
+const nextOrderNo = run('nextOrderNo');
+const safeCell = run('safeCell_');
+const orderRow = run('orderRow_');
+const autoId = run('autoId_');
+
+// 照試算表的樣子做測試資料：用網站內建的 products.js（跟 2026-12-10 填進試算表的內容一樣）
+const win = {};
+new Function('window', fs.readFileSync(path.join(root, 'js/products.js'), 'utf8'))(win);
+const COLOR_NAME = { '#D9DB8C': '金黃透綠', '#DDBF55': '金黃', '#C9952F': '琥黃', '#A9651F': '琥珀', '#A33A22': '胭脂透亮' };
+const productRows = win.PRODUCTS.map((p) => ({
+  上架: true, 售完: false, 區塊: p.group === 'bag' ? '茶包' : '茶葉', 代號: p.code || '', 品名: p.name,
+  規格: p.variants[0].label, 價格: p.variants[0].price, '推薦★': !!p.star, 產地: p.origin || '', 發酵: p.ferment || '',
+  烘焙: p.roast || '', 茶湯: COLOR_NAME[p.liquor], 風味: p.desc || '', 系統代號: p.id,
+}));
+const tables = () => ({
+  products: productRows.map((r) => Object.assign({}, r)),
+  addons: [
+    { 上架: true, 名稱: '極品精選茶葉禮盒（黑）', 加價: 50, 說明: '裝一包 4 兩茶', 系統代號: 'gift-black' },
+    { 上架: true, 名稱: '高級茶葉禮盒（紅）', 加價: 200, 說明: '半斤', 系統代號: 'gift-red' },
+    { 上架: false, 名稱: '下架的禮盒', 加價: 10, 系統代號: 'gift-off' },
+  ],
+  pickups: [
+    { 上架: true, 名稱: '到店自取', 需要地址: false, 付款方式: '到店付款、銀行轉帳', 運費: 0, 滿多少免運: '', 說明: '', 系統代號: 'store' },
+    { 上架: true, 名稱: '宅配到府', 需要地址: true, 付款方式: '銀行轉帳、貨到付款', 運費: '', 滿多少免運: '', 說明: '運費另計', 系統代號: 'delivery' },
+  ],
+  settings: [{ 項目: '公告', 內容: '春茶上市' }],
+});
+
+let passed = 0;
+const test = (name, fn) => { fn(); passed++; console.log(`ok - ${name}`); };
+
+test('試算表的茶單轉成訂購頁的格式', () => {
+  const c = buildCatalog(tables());
+  assert.strictEqual(c.products.length, 24);
+  assert.strictEqual(c.warnings.length, 0, c.warnings.join('\n')); // vm 裡的陣列跟這邊不是同一個 Array，不能直接 deepStrictEqual
+  const a = c.products.find((p) => p.id === 'a-fushou-lishan');
+  assert.strictEqual(a.code, 'A');
+  assert.strictEqual(a.liquor, '#DDBF55');
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(a.variants)), [{ label: '4兩', price: 750 }]);
+  assert.strictEqual(c.products.find((p) => p.id === 'bag-jasmine').group, 'bag');
+  assert.strictEqual(c.products.filter((p) => p.star).length, 6);
+  assert.strictEqual(c.addons.length, 2, '下架的加價購不出現');
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(c.pickups[0].payments)), ['到店付款', '銀行轉帳']);
+  assert.strictEqual(c.pickups[0].fee, 0);
+  assert.strictEqual(c.pickups[1].fee, null, '運費空白 = 另計');
+  assert.strictEqual(c.announcement, '春茶上市');
+});
+
+test('有問題的列跳過、寫進 warnings，不讓整份茶單壞掉', () => {
+  const t = tables();
+  t.products[0]['價格'] = '';
+  t.products[1]['上架'] = false;
+  t.products.push(Object.assign({}, productRows[2])); // 重複的系統代號
+  t.pickups[1]['運費'] = '一百';
+  const c = buildCatalog(t);
+  assert.strictEqual(c.products.length, 22);
+  assert.strictEqual(c.pickups.length, 1);
+  assert.strictEqual(c.warnings.length, 3);
+});
+
+test('家人新增的列沒填系統代號：自動給一個固定的代號', () => {
+  const t = tables();
+  t.products.push({ 上架: true, 品名: '新茶', 規格: '4兩', 價格: '$1,200', 系統代號: '' });
+  const c1 = buildCatalog(t);
+  const c2 = buildCatalog(t);
+  const p = c1.products.find((x) => x.name === '新茶');
+  assert.ok(/^p-/.test(p.id));
+  assert.strictEqual(p.id, c2.products.find((x) => x.name === '新茶').id);
+  assert.strictEqual(p.variants[0].price, 1200, '價格寫成 $1,200 也看得懂');
+  assert.strictEqual(p.liquor, '#DDBF55', '沒選茶湯就用金黃');
+  assert.notStrictEqual(autoId('p', ['', '新茶', '4兩']), autoId('p', ['', '新茶', '半斤']));
+});
+
+const catalog = buildCatalog(tables());
+const baseOrder = () => ({
+  items: [{ id: 'a-fushou-lishan', v: 0, qty: 2, price: 1 }, { id: 'bag-jasmine', v: 0, qty: 1 }],
+  addons: [{ id: 'gift-black', qty: 1 }],
+  pickup: 'delivery', payment: '銀行轉帳', name: '王小明', phone: '0912-345-678', address: '高雄市小港區漢民路 1 號', note: '謝謝',
+});
+
+test('用試算表的價格重算，客人傳來的價格不看', () => {
+  const r = priceOrder(catalog, baseOrder());
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.subtotal, 750 * 2 + 400);
+  assert.strictEqual(r.addonTotal, 50);
+  assert.strictEqual(r.shipping, null);
+  assert.strictEqual(r.total, 1950);
+  assert.strictEqual(r.lines[0].name, 'A 福壽梨山茶');
+  assert.strictEqual(r.phone, '0912345678');
+});
+
+test('運費：有填運費就算、滿額免運', () => {
+  const c = buildCatalog(Object.assign(tables(), {
+    pickups: [{ 上架: true, 名稱: '宅配到府', 需要地址: true, 付款方式: '貨到付款', 運費: 120, 滿多少免運: 2000, 系統代號: 'delivery' }],
+  }));
+  const o = Object.assign(baseOrder(), { payment: '貨到付款' });
+  assert.strictEqual(priceOrder(c, o).shipping, 120);
+  assert.strictEqual(priceOrder(c, o).total, 1950 + 120);
+  o.items[0].qty = 3; // 2250 + 400 + 50 ≥ 2000
+  assert.strictEqual(priceOrder(c, o).shipping, 0);
+});
+
+test('售完、下架、亂填的訂單會被擋下來', () => {
+  const t = tables();
+  t.products.find((r) => r['系統代號'] === 'a-fushou-lishan')['售完'] = true;
+  assert.strictEqual(priceOrder(buildCatalog(t), baseOrder()).code, 'SOLD_OUT');
+  const bad = (patch) => priceOrder(catalog, Object.assign(baseOrder(), patch));
+  assert.strictEqual(bad({ items: [{ id: 'nope', qty: 1 }] }).code, 'NOT_FOUND');
+  assert.strictEqual(bad({ items: [] }).code, 'INVALID');
+  assert.strictEqual(bad({ items: [{ id: 'a-fushou-lishan', qty: 21 }] }).code, 'INVALID');
+  assert.strictEqual(bad({ items: [{ id: 'a-fushou-lishan', qty: 1.5 }] }).code, 'INVALID');
+  assert.strictEqual(bad({ addons: [{ id: 'gift-off', qty: 1 }] }).code, 'NOT_FOUND', '下架的加價購不能買');
+  assert.strictEqual(bad({ payment: '線上刷卡' }).code, 'INVALID', '這種取貨方式沒開放的付款方式');
+  assert.strictEqual(bad({ pickup: 'nope' }).code, 'INVALID');
+  assert.strictEqual(bad({ phone: '12345' }).code, 'INVALID');
+  assert.strictEqual(bad({ address: '短' }).code, 'INVALID');
+  assert.strictEqual(bad({ name: '' }).code, 'INVALID');
+  assert.strictEqual(priceOrder(catalog, null).code, 'INVALID');
+});
+
+test('到店自取不需要地址，地址不會寫進訂單', () => {
+  const r = priceOrder(catalog, Object.assign(baseOrder(), { pickup: 'store', payment: '到店付款', address: '' }));
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.address, '');
+  assert.strictEqual(r.shipping, 0);
+});
+
+test('訂單編號：今天最大的流水號 +1（刪掉舊訂單也不會重複）', () => {
+  assert.strictEqual(nextOrderNo('261210', []), '261210-001');
+  assert.strictEqual(nextOrderNo('261210', ['261209-007', '261210-001', '261210-003', '', '訂單編號']), '261210-004');
+});
+
+test('寫進試算表前擋掉公式、保住電話開頭的 0', () => {
+  assert.strictEqual(safeCell('=IMPORTXML("http://x")'), `'=IMPORTXML("http://x")`);
+  assert.strictEqual(safeCell('+886'), `'+886`);
+  assert.strictEqual(safeCell('0912345678'), `'0912345678`);
+  assert.strictEqual(safeCell('王小明'), '王小明');
+  assert.strictEqual(safeCell(750), 750);
+  const row = orderRow('261210-001', 'now', priceOrder(catalog, Object.assign(baseOrder(), { name: '=1+1' })), 'LINE名', 'U123', 'req-1');
+  assert.strictEqual(row.length, 19, '要跟試算表「訂單」的 19 個欄位一樣');
+  assert.strictEqual(row[4], `'=1+1`);
+  assert.strictEqual(row[13], '另計');
+  assert.strictEqual(row[18], 'req-1');
+});
+
+console.log(`\n${passed} 項都通過`);

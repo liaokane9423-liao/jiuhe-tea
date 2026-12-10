@@ -1,0 +1,369 @@
+/**
+ * 究喝茶莊 訂購後台（Google Apps Script）
+ *
+ * 綁在 Google 試算表「究喝茶莊 訂購後台」上（試算表 → 擴充功能 → Apps Script），部署成「網頁應用程式」。
+ *   - 訂購頁打開時，GET ?action=catalog 讀茶單、加價購、取貨方式、公告（家人改試算表，網站就跟著變）。
+ *   - 客人在 LINE 裡送出訂單時，POST action=order：驗證是不是真的 LINE 使用者，用「試算表裡的價格」重算金額，
+ *     記到「訂單」分頁、給訂單編號。客人在聊天室訊息裡改金額也沒用，店家照試算表收錢。
+ *
+ * 2026-12-10 建立。部署設定：執行身分「我」、誰可以存取「所有人」（訂購頁沒有登入 Google，要讓它讀得到）。
+ * 這個檔案也放在公開的 GitHub repo（backend/Code.gs），所以裡面不能放任何密鑰。
+ * 之後接線上付款的金鑰，一律放在 Apps Script「專案設定 → 指令碼屬性」，不要寫進程式。
+ *
+ * 下面分兩種函式：
+ *   - 純計算（buildCatalog、priceOrder…）：不碰 Google 的服務，本機用 node 跑 tests/backend.test.js 測得到。
+ *   - 結尾有底線的（doGet、placeOrder_…）：要用到試算表、網路，只能在 Apps Script 上跑。
+ */
+
+const LINE_LOGIN_CHANNEL_ID = '2013072331'; // 驗證客人 LINE 身分（ID token）用。這是公開的 channel ID，不是密鑰
+const SHEETS = { products: '商品', addons: '加價購', pickups: '取貨方式', settings: '設定', orders: '訂單' };
+// 試算表「茶湯」欄的下拉選項 → 訂購頁白瓷碗裡的顏色（跟 js/products.js 開頭的對照表一樣）
+const LIQUOR_HEX = { 金黃透綠: '#D9DB8C', 金黃: '#DDBF55', 琥黃: '#C9952F', 琥珀: '#A9651F', 胭脂透亮: '#A33A22' };
+const DEFAULT_LIQUOR = '#DDBF55';
+const MAX_QTY = 20; // 跟網站 config.js 的 limits.maxQty 一樣
+const CATALOG_CACHE_SECONDS = 60; // 家人改完試算表，最多一分鐘訂購頁就會看到
+const CATALOG_CACHE_KEY = 'catalog-v1';
+const TIME_ZONE = 'Asia/Taipei';
+
+/* ======================== 純計算（本機測得到） ======================== */
+
+const text_ = (v) => (v === null || v === undefined ? '' : String(v).trim());
+// 勾選框是 true/false；家人手打「是」「v」也當作有勾
+const truthy_ = (v) => v === true || /^(true|是|v|y|yes|1)$/i.test(text_(v));
+// 空白 → null（例如運費空白 = 另計）；不是數字 → NaN，讓呼叫的人決定怎麼處理
+const num_ = (v) => {
+  if (v === '' || v === null || v === undefined) return null;
+  const n = typeof v === 'number' ? v : Number(text_(v).replace(/[$,，\s元]/g, ''));
+  return Number.isFinite(n) ? n : NaN;
+};
+// 家人新增的列「系統代號」會是空的：用內容算一個固定的代號（內容沒改，代號就不會變）
+function autoId_(prefix, parts) {
+  let h = 0x811c9dc5;
+  const s = parts.join('|');
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `${prefix}-${h.toString(36)}`;
+}
+const displayName_ = (p) => (p.code ? `${p.code} ${p.name}` : p.name);
+
+/**
+ * 試算表的列 → 訂購頁要的茶單。
+ * tables 的每一列是「表頭 → 值」的物件，表頭已經去掉括號說明（例如「系統代號（請勿修改）」→「系統代號」）。
+ * 有問題的列不會讓整份茶單壞掉：跳過那一列，寫進 warnings。
+ */
+function buildCatalog(tables) {
+  const warnings = [];
+
+  const products = [];
+  const seen = {};
+  (tables.products || []).forEach((r, i) => {
+    const name = text_(r['品名']);
+    if (!name || !truthy_(r['上架'])) return;
+    const price = num_(r['價格']);
+    if (!(price > 0)) { warnings.push(`商品第 ${i + 2} 列「${name}」的價格不對，先不顯示`); return; }
+    const code = text_(r['代號']);
+    const label = text_(r['規格']);
+    const id = text_(r['系統代號']) || autoId_('p', [code, name, label]);
+    if (seen[id]) { warnings.push(`商品第 ${i + 2} 列「${name}」跟前面重複了，先不顯示`); return; }
+    seen[id] = true;
+    const liquor = text_(r['茶湯']);
+    products.push({
+      id,
+      code,
+      name,
+      group: text_(r['區塊']) === '茶包' ? 'bag' : 'tea',
+      star: truthy_(r['推薦★'] !== undefined ? r['推薦★'] : r['推薦']),
+      soldOut: truthy_(r['售完']),
+      origin: text_(r['產地']),
+      ferment: text_(r['發酵']),
+      roast: text_(r['烘焙']),
+      liquor: LIQUOR_HEX[liquor] || (/^#[0-9a-f]{6}$/i.test(liquor) ? liquor : DEFAULT_LIQUOR),
+      desc: text_(r['風味']),
+      variants: [{ label, price }],
+    });
+  });
+
+  const addons = [];
+  (tables.addons || []).forEach((r, i) => {
+    const name = text_(r['名稱']);
+    if (!name || !truthy_(r['上架'])) return;
+    const price = num_(r['加價']);
+    if (price === null || !(price >= 0)) { warnings.push(`加價購第 ${i + 2} 列「${name}」的金額不對，先不顯示`); return; }
+    const id = text_(r['系統代號']) || autoId_('a', [name]);
+    if (seen[id]) { warnings.push(`加價購第 ${i + 2} 列「${name}」跟前面重複了，先不顯示`); return; }
+    seen[id] = true;
+    addons.push({ id, name, price, desc: text_(r['說明']) });
+  });
+
+  const pickups = [];
+  (tables.pickups || []).forEach((r, i) => {
+    const label = text_(r['名稱']);
+    if (!label || !truthy_(r['上架'])) return;
+    const payments = text_(r['付款方式']).split(/[、,，;；\s]+/).filter(Boolean);
+    if (!payments.length) { warnings.push(`取貨方式「${label}」沒有填付款方式，先不顯示`); return; }
+    const fee = num_(r['運費']);
+    const freeOver = num_(r['滿多少免運']);
+    if (Number.isNaN(fee) || Number.isNaN(freeOver)) { warnings.push(`取貨方式「${label}」的運費寫錯了（要填數字或留空），先不顯示`); return; }
+    const id = text_(r['系統代號']) || autoId_('k', [label]);
+    pickups.push({
+      id,
+      label,
+      needsAddress: truthy_(r['需要地址']),
+      payments,
+      fee, // null = 運費另計（店家在聊天室回覆）
+      freeOver, // null = 沒有滿額免運
+      note: text_(r['說明']),
+    });
+  });
+  if (!pickups.length) warnings.push('「取貨方式」分頁沒有上架的項目，訂購頁會改用網站內建的取貨方式');
+
+  let announcement = '';
+  (tables.settings || []).forEach((r) => {
+    if (text_(r['項目']) === '公告') announcement = text_(r['內容']);
+  });
+
+  return { ok: true, version: 1, products, addons, pickups, announcement, warnings };
+}
+
+/**
+ * 用茶單（試算表的價格）重算一張訂單。客人傳來的金額一律不看，只看「代號 + 數量」。
+ * 回傳 ok:false 時，code 是給程式看的、message 是給客人看的。
+ */
+function priceOrder(catalog, order) {
+  const fail = (code, message) => ({ ok: false, code, message });
+  const o = order || {};
+  const productById = {};
+  catalog.products.forEach((p) => { productById[p.id] = p; });
+  const addonById = {};
+  catalog.addons.forEach((a) => { addonById[a.id] = a; });
+
+  const items = Array.isArray(o.items) ? o.items : [];
+  if (!items.length) return fail('INVALID', '訂單裡還沒有茶葉。');
+  if (items.length > 50) return fail('INVALID', '品項太多了，請分兩張訂單。');
+  const lines = [];
+  for (const it of items) {
+    const p = it && productById[it.id];
+    if (!p) return fail('NOT_FOUND', '有品項剛下架了，請重新整理後再挑一次。');
+    if (p.soldOut) return fail('SOLD_OUT', `「${displayName_(p)}」剛售完，已經從訂單拿掉，請確認後再送出。`);
+    const v = p.variants[Number(it.v) || 0];
+    const qty = Number(it.qty);
+    if (!v || !Number.isInteger(qty) || qty < 1 || qty > MAX_QTY) return fail('INVALID', '數量不對，請重新整理後再試一次。');
+    lines.push({ id: p.id, name: displayName_(p), label: v.label, qty, price: v.price, amount: v.price * qty });
+  }
+
+  const addonLines = [];
+  for (const it of Array.isArray(o.addons) ? o.addons : []) {
+    const a = it && addonById[it.id];
+    const qty = Number(it && it.qty);
+    if (!a) return fail('NOT_FOUND', '有加價購項目剛下架了，請重新整理後再試一次。');
+    if (!Number.isInteger(qty) || qty < 0 || qty > MAX_QTY) return fail('INVALID', '加價購數量不對。');
+    if (qty > 0) addonLines.push({ id: a.id, name: a.name, qty, price: a.price, amount: a.price * qty });
+  }
+
+  const pickup = catalog.pickups.find((k) => k.id === o.pickup);
+  if (!pickup) return fail('INVALID', '取貨方式有變動，請重新選一次。');
+  const payment = text_(o.payment);
+  if (pickup.payments.indexOf(payment) < 0) return fail('INVALID', '付款方式有變動，請重新選一次。');
+  const name = text_(o.name);
+  if (!name || name.length > 20) return fail('INVALID', '請填姓名（20 個字以內）。');
+  const phone = text_(o.phone).replace(/[\s()-]/g, '');
+  if (!/^0\d{8,9}$/.test(phone)) return fail('INVALID', '電話格式不對，請填含區碼的數字，例如 0912345678。');
+  const address = pickup.needsAddress ? text_(o.address) : '';
+  if (pickup.needsAddress && (address.length < 6 || address.length > 100)) return fail('INVALID', '宅配要填完整的寄送地址。');
+  const note = text_(o.note).slice(0, 200);
+
+  const subtotal = lines.reduce((s, l) => s + l.amount, 0);
+  const addonTotal = addonLines.reduce((s, l) => s + l.amount, 0);
+  let shipping = null; // null = 運費另計
+  if (pickup.fee !== null) shipping = pickup.freeOver !== null && subtotal + addonTotal >= pickup.freeOver ? 0 : pickup.fee;
+  return {
+    ok: true,
+    lines,
+    addonLines,
+    subtotal,
+    addonTotal,
+    shipping,
+    total: subtotal + addonTotal + (shipping || 0),
+    pickup: pickup.label,
+    needsAddress: pickup.needsAddress,
+    payment,
+    name,
+    phone,
+    address,
+    note,
+  };
+}
+
+// 訂單編號「日期-流水號」，例如 261210-003。取今天最大的流水號 +1，不是用「今天有幾筆」：
+// 家人刪掉一筆舊訂單時，用筆數算會發出重複的編號。
+function nextOrderNo(today, existingNos) {
+  let max = 0;
+  existingNos.forEach((no) => {
+    const m = String(no).match(/^(\d{6})-(\d+)$/);
+    if (m && m[1] === today) max = Math.max(max, Number(m[2]));
+  });
+  return `${today}-${String(max + 1).padStart(3, '0')}`;
+}
+
+// 寫進試算表的字：開頭是 = + - @ 會被當成公式（客人可以藉此塞公式進店家的試算表），
+// 電話開頭的 0 會被試算表吃掉。這兩種前面都加 ' 讓它保持文字。
+function safeCell_(v) {
+  if (typeof v !== 'string') return v;
+  return /^[=+\-@]/.test(v) || /^0\d/.test(v) ? `'${v}` : v;
+}
+
+// 訂單分頁的一列，順序要跟試算表「訂單」的表頭一樣
+function orderRow_(orderNo, now, priced, lineName, userId, requestId) {
+  const money = (n) => `$${n}`;
+  return [
+    orderNo,
+    now,
+    '新訂單',
+    '未付款',
+    priced.name,
+    priced.phone,
+    priced.pickup,
+    priced.address,
+    priced.payment,
+    priced.lines.map((l) => `${l.name} ${l.label} ×${l.qty} ${money(l.amount)}`).join('\n'),
+    priced.addonLines.map((l) => `${l.name} ×${l.qty} ${money(l.amount)}`).join('\n'),
+    priced.subtotal,
+    priced.addonTotal,
+    priced.shipping === null ? '另計' : priced.shipping,
+    priced.total,
+    priced.note,
+    lineName,
+    userId,
+    requestId,
+  ].map(safeCell_);
+}
+
+/* ======================== 只能在 Apps Script 上跑 ======================== */
+
+function doGet(e) {
+  try {
+    const action = (e && e.parameter && e.parameter.action) || 'catalog';
+    if (action === 'catalog') return json_(getCatalogCached_());
+    return json_({ ok: false, code: 'BAD_ACTION', message: '不認得的請求' });
+  } catch (ex) {
+    console.error(ex);
+    return json_({ ok: false, code: 'SERVER', message: '後台出錯了' });
+  }
+}
+
+// 訂購頁用 text/plain 送 JSON（不會觸發瀏覽器的 CORS 預檢，Apps Script 不處理預檢）
+function doPost(e) {
+  try {
+    const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    if (body.action === 'order') return json_(placeOrder_(body));
+    return json_({ ok: false, code: 'BAD_ACTION', message: '不認得的請求' });
+  } catch (ex) {
+    console.error(ex);
+    return json_({ ok: false, code: 'SERVER', message: '後台出錯了' });
+  }
+}
+
+function json_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+// 讀一個分頁：第一列是表頭，表頭的括號說明去掉（「系統代號（請勿修改）」→「系統代號」）
+function readTable_(sheetName) {
+  const sheet = SpreadsheetApp.getActive().getSheetByName(sheetName);
+  if (!sheet) return [];
+  const values = sheet.getDataRange().getValues();
+  if (values.length < 2) return [];
+  const headers = values[0].map((h) => text_(h).split('（')[0].split('(')[0].trim());
+  return values.slice(1).map((row) => {
+    const obj = {};
+    headers.forEach((h, i) => { if (h) obj[h] = row[i]; });
+    return obj;
+  });
+}
+
+function getCatalog_() {
+  return buildCatalog({
+    products: readTable_(SHEETS.products),
+    addons: readTable_(SHEETS.addons),
+    pickups: readTable_(SHEETS.pickups),
+    settings: readTable_(SHEETS.settings),
+  });
+}
+
+function getCatalogCached_() {
+  const cache = CacheService.getScriptCache();
+  const hit = cache.get(CATALOG_CACHE_KEY);
+  if (hit) return JSON.parse(hit);
+  const catalog = getCatalog_();
+  cache.put(CATALOG_CACHE_KEY, JSON.stringify(catalog), CATALOG_CACHE_SECONDS);
+  return catalog;
+}
+
+// 家人一改試算表就把快取清掉，訂購頁下次打開就是新的（清不掉也沒關係，最多等一分鐘）
+function onEdit() {
+  try { CacheService.getScriptCache().remove(CATALOG_CACHE_KEY); } catch (ex) { /* 簡單觸發條件可能沒權限，不影響 */ }
+}
+
+// 試算表上方多一個選單，手動清快取用
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('究喝茶莊').addItem('立刻更新訂購頁', 'refreshCatalog').addToUi();
+}
+function refreshCatalog() {
+  CacheService.getScriptCache().remove(CATALOG_CACHE_KEY);
+  const c = getCatalog_();
+  const msg = `訂購頁會顯示 ${c.products.length} 項商品、${c.addons.length} 項加價購、${c.pickups.length} 種取貨方式。` +
+    (c.warnings.length ? `\n\n要注意：\n${c.warnings.join('\n')}` : '');
+  SpreadsheetApp.getUi().alert(msg);
+}
+
+// 問 LINE 這個 ID token 是不是真的、是不是我們的 channel 發的。成功回傳 { userId, name }，失敗回傳 null
+function verifyIdToken_(idToken) {
+  if (!idToken) return null;
+  const res = UrlFetchApp.fetch('https://api.line.me/oauth2/v2.1/verify', {
+    method: 'post',
+    payload: { id_token: idToken, client_id: LINE_LOGIN_CHANNEL_ID },
+    muteHttpExceptions: true,
+  });
+  if (res.getResponseCode() !== 200) {
+    console.warn('ID token 驗證失敗', res.getResponseCode(), res.getContentText());
+    return null;
+  }
+  const p = JSON.parse(res.getContentText());
+  return p && p.sub ? { userId: p.sub, name: text_(p.name) } : null;
+}
+
+function placeOrder_(body) {
+  const who = verifyIdToken_(body.idToken);
+  if (!who) return { ok: false, code: 'AUTH', message: '沒辦法確認 LINE 身分' };
+
+  const priced = priceOrder(getCatalog_(), body); // 下單一律讀最新的試算表，不用快取（售完、改價要馬上生效）
+  if (!priced.ok) return priced;
+
+  const requestId = text_(body.requestId).slice(0, 64);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000); // 同時兩張訂單時，訂單編號才不會重複
+  try {
+    const sheet = SpreadsheetApp.getActive().getSheetByName(SHEETS.orders);
+    const recent = recentRows_(sheet, 300);
+    if (requestId) {
+      // 同一次送出被重送（網路重試）→ 回傳原本那張，不要記兩次
+      const dup = recent.find((r) => r[18] === requestId);
+      if (dup) return Object.assign({}, priced, { orderNo: dup[0], duplicate: true });
+    }
+    const today = Utilities.formatDate(new Date(), TIME_ZONE, 'yyMMdd');
+    const orderNo = nextOrderNo(today, recent.map((r) => r[0]));
+    sheet.appendRow(orderRow_(orderNo, new Date(), priced, who.name, who.userId, requestId));
+    return Object.assign({}, priced, { orderNo });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function recentRows_(sheet, n) {
+  const last = sheet.getLastRow();
+  if (last < 2) return [];
+  const start = Math.max(2, last - n + 1);
+  return sheet.getRange(start, 1, last - start + 1, 19).getValues();
+}
