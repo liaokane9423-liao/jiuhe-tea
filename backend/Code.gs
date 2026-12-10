@@ -146,7 +146,8 @@ function priceOrder(catalog, order) {
   for (const it of items) {
     const p = it && productById[it.id];
     if (!p) return fail('NOT_FOUND', '有品項剛下架了，請重新整理後再挑一次。');
-    if (p.soldOut) return fail('SOLD_OUT', `「${displayName_(p)}」剛售完，已經從訂單拿掉，請確認後再送出。`);
+    // 附上 id：網站靠它把這款從購物車拿掉（網站讀的茶單有快取，不一定已經看到「售完」）
+    if (p.soldOut) return Object.assign(fail('SOLD_OUT', `「${displayName_(p)}」剛售完，已經從訂單拿掉，請確認後再送出。`), { id: p.id });
     const v = p.variants[Number(it.v) || 0];
     const qty = Number(it.qty);
     if (!v || !Number.isInteger(qty) || qty < 1 || qty > MAX_QTY) return fail('INVALID', '數量不對，請重新整理後再試一次。');

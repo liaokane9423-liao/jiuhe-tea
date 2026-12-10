@@ -21,6 +21,8 @@
       <h1 class="shop-name" id="shop-name">究喝茶莊</h1>
       <p class="tagline" id="tagline"></p>
       <p class="lead">挑好茶葉、選好取貨方式，訂單會直接傳到店裡的 LINE。</p>
+      <!-- 公告：後台試算表「設定」分頁的「公告」，空白就不顯示 -->
+      <p class="notice" id="notice" hidden></p>
       <p class="sample-note" id="sample-note" hidden>目前是範例商品和價格，還不是店裡真正的品項。</p>
     </header>
 
@@ -63,7 +65,13 @@
       </header>
       <ul class="order-items" id="order-items"></ul>
       <p class="order-empty" id="order-empty" hidden>訂單裡還沒有茶葉。<button type="button" class="link" data-close>回去挑茶</button></p>
-      <p class="order-total" id="order-total-row"><span>茶葉合計</span><span class="num" id="order-total"></span></p>
+      <!-- 加價購：後台試算表「加價購」分頁，訂單裡有茶才顯示 -->
+      <section class="addons" id="addon-section" aria-labelledby="addon-title" hidden>
+        <h3 class="addons-title" id="addon-title">加價購 <span>要搭配茶葉一起買</span></h3>
+        <ul class="addon-list" id="addon-list"></ul>
+      </section>
+      <!-- 金額明細：茶葉合計、加價購、運費（宅配才有）、總計，由 app.js 的 renderTotals 填 -->
+      <div class="order-totals" id="order-total-row"></div>
 
       <form id="order-form" novalidate>
         <label class="field">

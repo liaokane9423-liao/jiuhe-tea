@@ -14,6 +14,11 @@ window.SHOP_CONFIG = {
   // 店裡原本的帳號是 @080qkuqv（茶單上 QR code 連的那個），2026-12-09 曾經填過。
   OA_BASIC_ID: '@304nqwem',
 
+  // 後台（Google 試算表＋Apps Script）部署後拿到的「網頁應用程式」網址，長得像 https://script.google.com/macros/s/…/exec
+  // 填了：茶單、加價購、取貨方式、公告從試算表讀；在 LINE 裡送出的訂單會記到試算表、有訂單編號。
+  // 留空或讀不到：用下面和 products.js 的內建資料，跟沒有後台時一樣。部署步驟見 backend/README.md。
+  BACKEND_URL: '',
+
   shopName: '究喝茶莊',
   tagline: '小港漢民路 · 台灣茶葉專賣',
   address: '高雄市小港區漢民路 120-1 號',

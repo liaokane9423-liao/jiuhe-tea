@@ -178,6 +178,34 @@ body.sheet-open { overflow: hidden; }
 .shop-foot a { color: inherit; }
 .mode-note { margin-top: 12px !important; color: var(--amber); }
 
+/* ---------- 後台來的東西（2026-12-10）：公告、售完、加價購、金額明細 ---------- */
+.notice {
+  margin: 16px 0 0;
+  padding: 10px 14px;
+  border-left: 3px solid var(--amber);
+  border-radius: 0 10px 10px 0;
+  background: var(--bowl);
+  font-size: 0.9375rem;
+}
+.list-loading { padding: 32px 0; color: var(--stem); text-align: center; }
+/* 售完：碗淡掉、價格換成「已售完」，還是點得開看介紹 */
+.tea-row.is-soldout .bowl { opacity: 0.45; }
+.tea-row.is-soldout .tea-name { color: var(--stem); }
+.soldout-tag { padding: 2px 10px; border: 1px solid var(--rule); border-radius: 999px; font-size: 0.8125rem; color: var(--stem); }
+.addons { margin: 20px 0 4px; }
+.addons-title { margin: 0 0 4px; font-size: 0.875rem; font-weight: 600; }
+.addons-title span { margin-left: 6px; font-weight: 400; color: var(--stem); }
+.addon-list { list-style: none; margin: 0; padding: 0; }
+.addon-item { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px dashed var(--rule); }
+.addon-name { font-size: 0.9375rem; line-height: 1.4; }
+.addon-name small { display: block; font-size: 0.8125rem; color: var(--stem); }
+.stepper button:disabled { opacity: 0.3; cursor: default; }
+.order-totals { margin: 12px 0 24px; }
+.order-totals .order-total { margin: 4px 0; font-weight: 400; color: var(--stem); }
+.order-totals .order-total .num { font-size: 0.9375rem; }
+.order-totals .order-total.is-final { margin-top: 8px; font-weight: 700; color: var(--leaf); }
+.order-totals .order-total.is-final .num { font-size: 1.25rem; }
+
 /* ---------- 說明頁（privacy.html 隱私權政策） ---------- */
 .doc { padding-top: 32px; padding-bottom: 64px; }
 .doc h1 { margin: 12px 0 4px; font-family: var(--font-kai); font-size: 2rem; letter-spacing: 0.08em; }

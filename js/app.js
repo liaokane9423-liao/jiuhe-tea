@@ -1,20 +1,35 @@
 /* 究喝茶莊 LIFF 訂購頁
  * 流程：挑茶 → 加入訂單 → 填取貨資料 → 用 liff.sendMessages 以「客人的身分」傳到官方帳號聊天室。
  * 原則：送出沒確定成功就不清空訂單；不在 LINE 聊天室裡打開時，改給「複製／開啟聊天室」退路。
+ *
+ * 2026-12-10 加了後台（Google 試算表＋Apps Script，程式在 backend/Code.gs）：
+ *   - 茶單、加價購、取貨方式、公告改從後台讀，家人改試算表就好，不用改程式。
+ *     後台沒設定（config.js 的 BACKEND_URL 空白）或讀不到時，改用網站內建的 products.js 和 config.js，訂購頁不會停擺。
+ *   - 在 LINE 裡送出時，先把訂單送到後台：後台用試算表的價格重算、記一列、給訂單編號，聊天室訊息附上編號。
+ *     後台記不到（網路、後台壞掉）時照樣把訂單傳到聊天室，訊息裡註明「沒有編號」，店家手動補記。不能因為後台讓客人下不了單。
  */
 (function () {
   'use strict';
 
   const CFG = window.SHOP_CONFIG;
-  const PRODUCTS = window.PRODUCTS || [];
-  const BY_ID = new Map(PRODUCTS.map((p) => [p.id, p]));
   const CART_KEY = 'jiuhe-cart-v1';
+  const ADDON_KEY = 'jiuhe-addons-v1';
   const MAX_QTY = CFG.limits.maxQty;
   // sendMessages 只能在這些聊天室情境用；從官方帳號聊天室或圖文選單打開是 utou。
   // 2026-12-09 對過官方文件：只列一對一、群組、多人聊天（utou／group／room），沒有 square_chat（社群），照文件拿掉。
   const SEND_CONTEXTS = ['utou', 'group', 'room'];
 
-  const state = { cart: loadCart(), mode: 'demo', canSend: false, profile: null, initError: '', sending: false };
+  // 商品資料：先放網站內建的，後台讀到了再換（applyCatalog）
+  let PRODUCTS = [];
+  let BY_ID = new Map();
+  let ADDONS = [];
+  let ADDON_BY_ID = new Map();
+  let PICKUPS = [];
+  let ANNOUNCEMENT = '';
+
+  const state = {
+    cart: [], addons: {}, mode: 'demo', canSend: false, profile: null, initError: '', sending: false, catalogSource: 'local',
+  };
 
   const $ = (sel) => document.querySelector(sel);
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -23,6 +38,55 @@
   // 茶單上的代號（A、B…）放在名字前面：店家看訂單才分得出同名的茶（2026-12-09 的茶單 A、G、V 都叫福壽梨山茶）
   const displayName = (p) => (p.code ? `${p.code} ${p.name}` : p.name);
   const nameHtml = (p) => `${p.code ? `<span class="tea-code">${esc(p.code)}</span>` : ''}${esc(p.name)}${p.star ? '<span class="star">★</span>' : ''}`;
+  function withTimeout(promise, ms) {
+    return Promise.race([promise, new Promise((_, rej) => setTimeout(() => rej(new Error('逾時')), ms))]);
+  }
+
+  /* ---------- 商品資料（後台或網站內建） ---------- */
+  function setProducts(list) {
+    PRODUCTS = list;
+    BY_ID = new Map(list.map((p) => [p.id, p]));
+  }
+  function setAddons(list) {
+    ADDONS = list;
+    ADDON_BY_ID = new Map(list.map((a) => [a.id, a]));
+  }
+  // config.js 的取貨方式（付款用代號）→ 跟後台一樣的格式（付款直接是文字）
+  function localPickups() {
+    return CFG.pickupOptions.map((o) => ({
+      id: o.id,
+      label: o.label,
+      needsAddress: !!o.needsAddress,
+      payments: o.payments.map((id) => CFG.paymentOptions[id]).filter(Boolean),
+      fee: o.needsAddress ? null : 0, // 網站內建的設定沒有運費：宅配一律「另計」
+      freeOver: null,
+      note: o.note || '',
+    }));
+  }
+  const validProduct = (p) => p && typeof p.id === 'string' && p.name && Array.isArray(p.variants) && p.variants[0] && p.variants[0].price > 0;
+  function applyCatalog(c) {
+    const products = (c.products || []).filter(validProduct);
+    if (!products.length) throw new Error('後台的茶單是空的');
+    setProducts(products);
+    setAddons((c.addons || []).filter((a) => a && a.id && a.name && a.price >= 0));
+    const pickups = (c.pickups || []).filter((k) => k && k.id && k.label && Array.isArray(k.payments) && k.payments.length);
+    PICKUPS = pickups.length ? pickups : localPickups();
+    ANNOUNCEMENT = typeof c.announcement === 'string' ? c.announcement : '';
+    if (c.warnings && c.warnings.length) console.warn('[jiuhe] 後台茶單有幾列被跳過：', c.warnings);
+  }
+  async function loadCatalog() {
+    if (!CFG.BACKEND_URL) return;
+    try {
+      const res = await withTimeout(fetch(`${CFG.BACKEND_URL}?action=catalog`, { cache: 'no-store' }), 8000);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const c = await res.json();
+      if (!c || !c.ok) throw new Error((c && c.message) || '後台回傳錯誤');
+      applyCatalog(c);
+      state.catalogSource = 'backend';
+    } catch (ex) {
+      console.warn('[jiuhe] 讀不到後台的茶單，改用網站內建的', ex);
+    }
+  }
 
   /* ---------- 購物車（存在客人自己手機的 localStorage） ---------- */
   function loadCart() {
@@ -32,17 +96,31 @@
     const out = [];
     for (const it of raw) {
       const p = it && BY_ID.get(it.id);
-      if (!p) continue; // 商品下架或改了 id → 丟掉，不要猜
+      if (!p || p.soldOut) continue; // 下架、改了代號、售完 → 拿掉，不要猜
       const v = Number(it.v);
       const qty = Number(it.qty);
       if (!Number.isInteger(v) || !p.variants[v]) continue;
       if (!Number.isInteger(qty) || qty < 1) continue;
-      out.push({ id: p.id, v, qty: Math.min(qty, MAX_QTY) }); // 價格不存，一律從 products.js 算
+      out.push({ id: p.id, v, qty: Math.min(qty, MAX_QTY) }); // 價格不存，一律從目前的茶單算
     }
     return out;
   }
   function saveCart() {
     try { localStorage.setItem(CART_KEY, JSON.stringify(state.cart)); } catch (e) { /* 無痕模式存不了，不影響這次下單 */ }
+  }
+  function loadAddons() {
+    let raw;
+    try { raw = JSON.parse(localStorage.getItem(ADDON_KEY) || '{}'); } catch (e) { return {}; }
+    const out = {};
+    if (!raw || typeof raw !== 'object') return out;
+    Object.keys(raw).forEach((id) => {
+      const qty = Number(raw[id]);
+      if (ADDON_BY_ID.has(id) && Number.isInteger(qty) && qty > 0) out[id] = Math.min(qty, MAX_QTY);
+    });
+    return out;
+  }
+  function saveAddons() {
+    try { localStorage.setItem(ADDON_KEY, JSON.stringify(state.addons)); } catch (e) { /* 同上 */ }
   }
   function addToCart(id, v, qty) {
     const hit = state.cart.find((it) => it.id === id && it.v === v);
@@ -54,6 +132,9 @@
   const lineTotal = (it) => BY_ID.get(it.id).variants[it.v].price * it.qty;
   const cartTotal = () => state.cart.reduce((s, it) => s + lineTotal(it), 0);
   const cartCount = () => state.cart.reduce((s, it) => s + it.qty, 0);
+  // 加價購要搭配茶葉：訂單裡沒有茶，加價購就不算
+  const addonEntries = () => (state.cart.length ? Object.keys(state.addons).filter((id) => ADDON_BY_ID.has(id) && state.addons[id] > 0) : []);
+  const addonTotal = () => addonEntries().reduce((s, id) => s + ADDON_BY_ID.get(id).price * state.addons[id], 0);
 
   /* ---------- 茶葉列表 ---------- */
   function metaHtml(p) {
@@ -63,7 +144,7 @@
     if (p.roast) parts.push(esc(p.roast));
     return parts.join(' · ');
   }
-  // 茶葉、茶包分兩區，各自依茶湯由淡到濃（products.js 的順序就是畫面順序）
+  // 茶葉、茶包分兩區，各自依茶湯由淡到濃（茶單的順序就是畫面順序）
   function renderList() {
     // 找不到茶包區 = 手機拿到快取裡的舊 index.html、配上新的 app.js（GitHub Pages 快取 10 分鐘）。
     // 2026-12-09 本機測試頁就遇到過，整頁當掉、連 LIFF 都沒初始化。這時茶包跟茶葉放一起，不要讓頁面壞掉。
@@ -80,14 +161,17 @@
     ul.style.setProperty('--ramp', `linear-gradient(${items.map((p) => safeColor(p.liquor)).join(',')})`);
     items.forEach((p, i) => {
       const li = document.createElement('li');
+      const price = p.soldOut
+        ? '<span class="soldout-tag">已售完</span>'
+        : `<span class="unit">${esc(p.variants[0].label)}</span><span class="num">${money(p.variants[0].price)}</span>`;
       li.innerHTML = `
-        <button type="button" class="tea-row" data-id="${esc(p.id)}">
+        <button type="button" class="tea-row${p.soldOut ? ' is-soldout' : ''}" data-id="${esc(p.id)}">
           <span class="bowl" aria-hidden="true"><span class="liquor"></span><span class="badge" hidden></span></span>
           <span class="tea-info">
             <span class="tea-name">${nameHtml(p)}</span>
             <span class="tea-meta">${metaHtml(p)}</span>
           </span>
-          <span class="tea-price"><span class="unit">${esc(p.variants[0].label)}</span><span class="num">${money(p.variants[0].price)}</span></span>
+          <span class="tea-price">${price}</span>
         </button>`;
       const btn = li.firstElementChild;
       btn.style.setProperty('--c', safeColor(p.liquor));
@@ -95,6 +179,12 @@
       btn.addEventListener('click', () => openTea(p.id));
       ul.appendChild(li);
     });
+  }
+  function renderNotice() {
+    const el = $('#notice');
+    if (!el) return; // 舊的 index.html 沒有公告區（同上，快取的關係）
+    el.hidden = !ANNOUNCEMENT;
+    el.textContent = ANNOUNCEMENT;
   }
 
   /* ---------- 單一茶葉面板 ---------- */
@@ -129,10 +219,12 @@
       </div>`;
     body.querySelector('.tea-hero').style.setProperty('--c', safeColor(p.liquor));
     const variant = () => Number(body.querySelector('input[name="variant"]:checked').value);
+    const addBtn = $('#add-to-order');
     const refresh = () => {
       $('#tea-qty').textContent = qty;
-      $('#add-to-order').textContent = `加入訂單 · ${money(p.variants[variant()].price * qty)}`;
+      addBtn.textContent = p.soldOut ? '已售完' : `加入訂單 · ${money(p.variants[variant()].price * qty)}`;
     };
+    addBtn.disabled = !!p.soldOut;
     body.querySelector('.chips').addEventListener('change', refresh);
     body.querySelector('.stepper').addEventListener('click', (e) => {
       const b = e.target.closest('[data-step]');
@@ -140,7 +232,8 @@
       qty = Math.max(1, Math.min(MAX_QTY, qty + Number(b.dataset.step)));
       refresh();
     });
-    $('#add-to-order').addEventListener('click', () => {
+    addBtn.addEventListener('click', () => {
+      if (p.soldOut) return;
       addToCart(p.id, variant(), qty);
       $('#tea-sheet').close();
     });
@@ -155,7 +248,7 @@
     bar.classList.toggle('is-visible', count > 0);
     bar.inert = count === 0;
     $('#bar-count').textContent = count ? `${count} 件` : '';
-    $('#bar-total').textContent = count ? money(cartTotal()) : '';
+    $('#bar-total').textContent = count ? money(cartTotal() + addonTotal()) : '';
     document.querySelectorAll('.tea-row').forEach((row) => {
       const n = state.cart.filter((it) => it.id === row.dataset.id).reduce((s, it) => s + it.qty, 0);
       const badge = row.querySelector('.badge');
@@ -191,7 +284,46 @@
     $('#order-empty').hidden = !empty;
     $('#order-total-row').hidden = empty;
     $('#order-form').hidden = empty;
-    $('#order-total').textContent = money(cartTotal());
+    renderAddons(empty);
+    renderTotals();
+  }
+
+  // 加價購：在訂單面板裡加，不在茶葉列表裡（要先挑茶才有意義）
+  function renderAddons(cartEmpty) {
+    const section = $('#addon-section');
+    if (!section) return; // 舊的 index.html（快取）沒有這一區
+    section.hidden = cartEmpty || ADDONS.length === 0;
+    $('#addon-list').innerHTML = ADDONS.map((a) => {
+      const qty = state.addons[a.id] || 0;
+      return `
+        <li class="addon-item">
+          <span class="addon-name">${esc(a.name)}${a.desc ? `<small>${esc(a.desc)}</small>` : ''}</span>
+          <span class="oi-right">
+            <span class="num">+${money(a.price)}</span>
+            <span class="stepper stepper-sm" role="group" aria-label="${esc(a.name)} 數量">
+              <button type="button" data-addon="${esc(a.id)}" data-step="-1" aria-label="減少一個"${qty ? '' : ' disabled'}>−</button>
+              <output class="num">${qty}</output>
+              <button type="button" data-addon="${esc(a.id)}" data-step="1" aria-label="增加一個">＋</button>
+            </span>
+          </span>
+        </li>`;
+    }).join('');
+  }
+
+  // 金額明細：茶葉、加價購、運費（宅配才有）、總計
+  function totalRows(pr) {
+    const rows = [['茶葉合計', money(pr.subtotal)]];
+    if (pr.addonTotal) rows.push(['加價購', money(pr.addonTotal)]);
+    if (pr.needsAddress) rows.push(['運費', pr.shipping === null ? '另計，等店家回覆' : pr.shipping === 0 ? '免運' : money(pr.shipping)]);
+    if (rows.length > 1) rows.push(['總計', money(pr.total) + (pr.needsAddress && pr.shipping === null ? '（不含運費）' : '')]);
+    return rows;
+  }
+  function renderTotals() {
+    const box = $('#order-total-row');
+    if (!state.cart.length) return;
+    const pr = priceLocal({ pickup: currentPickup(), payment: '', name: '', phone: '', address: '', note: '' });
+    box.innerHTML = totalRows(pr).map(([k, v], i, all) =>
+      `<p class="order-total${i === all.length - 1 ? ' is-final' : ''}"><span>${esc(k)}</span><span class="num">${esc(v)}</span></p>`).join('');
   }
 
   $('#order-items').addEventListener('click', (e) => {
@@ -204,6 +336,18 @@
     saveCart();
     renderCart();
   });
+  if ($('#addon-list')) {
+    $('#addon-list').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-addon]');
+      if (!b || !ADDON_BY_ID.has(b.dataset.addon)) return;
+      const id = b.dataset.addon;
+      const qty = Math.max(0, Math.min(MAX_QTY, (state.addons[id] || 0) + Number(b.dataset.step)));
+      if (qty) state.addons[id] = qty;
+      else delete state.addons[id];
+      saveAddons();
+      renderCart();
+    });
+  }
 
   $('#open-order').addEventListener('click', () => {
     const nameInput = $('#order-form').elements.namedItem('name');
@@ -217,10 +361,16 @@
   const form = $('#order-form');
   const currentPickup = () => {
     const v = form.elements.namedItem('pickup');
-    return CFG.pickupOptions.find((o) => o.id === (v && v.value)) || CFG.pickupOptions[0];
+    return PICKUPS.find((o) => o.id === (v && v.value)) || PICKUPS[0];
   };
   function radios(name, items, checkedId) {
     return items.map((o) => `<label class="chip"><input type="radio" name="${name}" value="${esc(o.id)}"${o.id === checkedId ? ' checked' : ''}><span>${esc(o.label)}</span></label>`).join('');
+  }
+  function renderPickups() {
+    const prev = form.elements.namedItem('pickup');
+    const keep = prev && PICKUPS.some((o) => o.id === prev.value) ? prev.value : PICKUPS[0].id;
+    $('#pickup-options').innerHTML = radios('pickup', PICKUPS, keep);
+    onPickupChange();
   }
   function onPickupChange() {
     const opt = currentPickup();
@@ -229,11 +379,11 @@
     $('#pickup-note').textContent = opt.note || '';
     const prev = form.elements.namedItem('payment');
     const keep = prev && opt.payments.includes(prev.value) ? prev.value : opt.payments[0];
-    $('#payment-options').innerHTML = radios('payment', opt.payments.map((id) => ({ id, label: CFG.paymentOptions[id] })), keep);
+    // 付款方式直接用文字當值（後台試算表填的就是文字）
+    $('#payment-options').innerHTML = radios('payment', opt.payments.map((label) => ({ id: label, label })), keep);
+    if (state.cart.length) renderTotals();
   }
-  $('#pickup-options').innerHTML = radios('pickup', CFG.pickupOptions, CFG.pickupOptions[0].id);
   $('#pickup-options').addEventListener('change', onPickupChange);
-  onPickupChange();
 
   function readForm() {
     const f = form.elements;
@@ -253,7 +403,7 @@
     // 手機 09xxxxxxxx（10 碼）或含區碼市話（9–10 碼）
     if (!/^0\d{8,9}$/.test(d.phone)) return { msg: '電話格式不對，請填含區碼的數字，例如 0912345678。', field: 'phone' };
     if (d.pickup.needsAddress && d.address.length < 6) return { msg: '宅配要填完整的寄送地址。', field: 'address' };
-    if (!CFG.paymentOptions[d.payment]) return { msg: '請選付款方式。' };
+    if (!d.pickup.payments.includes(d.payment)) return { msg: '請選付款方式。' };
     return null;
   }
   function showFormError(err) {
@@ -264,24 +414,54 @@
   }
   const hideFormError = () => { $('#form-error').hidden = true; };
 
-  function buildOrderText(d) {
-    const lines = [`【${CFG.shopName} 線上訂單】`, `姓名：${d.name}`, `電話：${d.phone}`, `取貨：${d.pickup.label}`];
-    if (d.pickup.needsAddress) lines.push(`地址：${d.address}`);
-    lines.push(`付款：${CFG.paymentOptions[d.payment]}`, '────────');
-    state.cart.forEach((it) => {
+  // 在客人手機上先算一次金額（畫面和沒接後台時用）。算法跟 backend/Code.gs 的 priceOrder 一樣，
+  // 改其中一邊要兩邊一起改。有接後台時，聊天室訊息用的是後台算的金額。
+  function priceLocal(d) {
+    const lines = state.cart.map((it) => {
       const p = BY_ID.get(it.id);
-      lines.push(`${displayName(p)} ${p.variants[it.v].label} ×${it.qty}　${money(lineTotal(it))}`);
+      const v = p.variants[it.v];
+      return { id: p.id, name: displayName(p), label: v.label, qty: it.qty, price: v.price, amount: v.price * it.qty };
     });
-    lines.push('────────', `茶葉合計：${money(cartTotal())}`);
-    if (d.pickup.needsAddress) lines.push('（運費另計，等店家回覆）');
-    if (d.note) lines.push(`備註：${d.note}`);
+    const addonLines = addonEntries().map((id) => {
+      const a = ADDON_BY_ID.get(id);
+      return { id, name: a.name, qty: state.addons[id], price: a.price, amount: a.price * state.addons[id] };
+    });
+    const subtotal = lines.reduce((s, l) => s + l.amount, 0);
+    const addons = addonLines.reduce((s, l) => s + l.amount, 0);
+    const k = d.pickup;
+    let shipping = null;
+    if (k.fee !== null) shipping = k.freeOver !== null && subtotal + addons >= k.freeOver ? 0 : k.fee;
+    return {
+      ok: true, lines, addonLines, subtotal, addonTotal: addons, shipping, total: subtotal + addons + (shipping || 0),
+      pickup: k.label, needsAddress: k.needsAddress, payment: d.payment, name: d.name, phone: d.phone,
+      address: k.needsAddress ? d.address : '', note: d.note,
+    };
+  }
+
+  // meta.orderNo：後台給的訂單編號；meta.unrecorded：在 LINE 裡送出、但後台沒記到
+  function buildOrderText(pr, meta) {
+    const m = meta || {};
+    const lines = [`【${CFG.shopName} 線上訂單】`];
+    if (m.orderNo) lines.push(`訂單編號：${m.orderNo}`);
+    lines.push(`姓名：${pr.name}`, `電話：${pr.phone}`, `取貨：${pr.pickup}`);
+    if (pr.needsAddress) lines.push(`地址：${pr.address}`);
+    lines.push(`付款：${pr.payment}`, '────────');
+    pr.lines.forEach((l) => lines.push(`${l.name} ${l.label} ×${l.qty}　${money(l.amount)}`));
+    if (pr.addonLines.length) {
+      lines.push('（加價購）');
+      pr.addonLines.forEach((l) => lines.push(`${l.name} ×${l.qty}　${money(l.amount)}`));
+    }
+    lines.push('────────');
+    totalRows(pr).forEach(([k, v]) => lines.push(`${k}：${v}`));
+    if (pr.note) lines.push(`備註：${pr.note}`);
+    if (m.unrecorded) lines.push('（這張訂單沒有拿到編號，店家會手動登記）');
     return lines.join('\n');
   }
 
   /* ---------- 訂單卡片（Flex Message） ----------
    * 2026-12-09 Kane 實測後覺得訂單只有文字太陽春，改成送兩則：先文字、再卡片。
    * 文字不能拿掉：LIFF 官方文件寫 liff.sendMessages() 送 Flex／範本訊息時 LINE 不會發 webhook（文字會），
-   * 店家後台怎麼顯示客人傳來的卡片也查不到說明。文字是訂單正本：店家一定看得到、能複製電話地址，之後要自動記帳也靠它。
+   * 店家後台怎麼顯示客人傳來的卡片也查不到說明。文字是訂單正本：店家一定看得到、能複製電話地址。
    * 卡片只負責好看：文字送成功就算下單成功；卡片做不出來或被 LINE 退件只記 log，不能讓客人以為沒下單。
    * 兩則分兩次 sendMessages 送（不是一次傳兩則），卡片格式出錯才不會連文字一起被退件。
    * 顏色照抄 css/style.css 的 :root，改配色兩邊都要改。
@@ -298,50 +478,59 @@
     fText(label, { flex: 0, size: 'sm', color: CARD_COLOR.stem }),
     fText(value, { flex: 1, size: 'sm', wrap: true }),
   ], { spacing: 'lg' });
+  const liquorOf = (id) => (BY_ID.get(id) ? BY_ID.get(id).liquor : '#cccccc');
 
-  function buildOrderCard(d) {
-    const items = state.cart.map((it) => {
-      const p = BY_ID.get(it.id);
-      return fBox('horizontal', [
-        fBowl(p.liquor),
-        fBox('vertical', [
-          fText(displayName(p), { weight: 'bold', wrap: true }),
-          fText(`${p.variants[it.v].label} ×${it.qty}`, { size: 'xs', color: CARD_COLOR.stem }),
-        ], { flex: 1 }),
-        fText(money(lineTotal(it)), { flex: 0, align: 'end' }),
-      ], { spacing: 'md', alignItems: 'center' });
-    });
+  function buildOrderCard(pr, meta) {
+    const m = meta || {};
+    const items = pr.lines.map((l) => fBox('horizontal', [
+      fBowl(liquorOf(l.id)),
+      fBox('vertical', [
+        fText(l.name, { weight: 'bold', wrap: true }),
+        fText(`${l.label} ×${l.qty}`, { size: 'xs', color: CARD_COLOR.stem }),
+      ], { flex: 1 }),
+      fText(money(l.amount), { flex: 0, align: 'end' }),
+    ], { spacing: 'md', alignItems: 'center' }));
+    const addons = pr.addonLines.map((l) => fBox('horizontal', [
+      fText(`＋ ${l.name} ×${l.qty}`, { flex: 1, size: 'sm', color: CARD_COLOR.stem, wrap: true }),
+      fText(money(l.amount), { flex: 0, size: 'sm', align: 'end' }),
+    ], { spacing: 'md' }));
     // 這張訂單的茶湯色：一款一段、寬度照數量，呼應網頁列表左邊那條茶湯色線
-    const strip = fBox('horizontal', state.cart.map((it) => fBox('vertical', [], {
-      flex: it.qty, backgroundColor: safeColor(BY_ID.get(it.id).liquor),
+    const strip = fBox('horizontal', pr.lines.map((l) => fBox('vertical', [], {
+      flex: l.qty, backgroundColor: safeColor(liquorOf(l.id)),
     })), { height: '6px', cornerRadius: '3px', margin: 'md' });
-    const info = [fInfo('姓名', d.name), fInfo('電話', d.phone), fInfo('取貨', d.pickup.label)];
-    if (d.pickup.needsAddress) info.push(fInfo('地址', d.address));
-    info.push(fInfo('付款', CFG.paymentOptions[d.payment]));
-    if (d.note) info.push(fInfo('備註', d.note));
+    const rows = totalRows(pr);
+    const totals = rows.map(([k, v], i) => {
+      const last = i === rows.length - 1;
+      return fBox('horizontal', [
+        fText(k, { flex: 1, size: 'sm', color: CARD_COLOR.stem }),
+        fText(v, last ? { flex: 0, size: 'xl', weight: 'bold' } : { flex: 0, size: 'sm' }),
+      ], { alignItems: 'center' });
+    });
+    const info = [fInfo('姓名', pr.name), fInfo('電話', pr.phone), fInfo('取貨', pr.pickup)];
+    if (pr.needsAddress) info.push(fInfo('地址', pr.address));
+    info.push(fInfo('付款', pr.payment));
+    if (pr.note) info.push(fInfo('備註', pr.note));
     const body = [
       fBox('baseline', [
         fText(CFG.shopName, { flex: 1, size: 'lg', weight: 'bold' }),
-        fText('線上訂單', { flex: 0, size: 'xs', color: CARD_COLOR.stem }),
+        fText(m.orderNo ? `No. ${m.orderNo}` : '線上訂單', { flex: 0, size: 'xs', color: CARD_COLOR.stem }),
       ]),
       strip,
       ...items,
+      ...addons,
       { type: 'separator', color: CARD_COLOR.rule },
-      fBox('horizontal', [
-        fText('茶葉合計', { flex: 1, size: 'sm', color: CARD_COLOR.stem }),
-        fText(money(cartTotal()), { flex: 0, size: 'xl', weight: 'bold' }),
-      ], { alignItems: 'center' }),
+      fBox('vertical', totals, { spacing: 'xs' }),
+      fBox('vertical', info, { spacing: 'sm', paddingAll: '12px', cornerRadius: '8px', backgroundColor: CARD_COLOR.table }),
     ];
-    if (d.pickup.needsAddress) body.push(fText('運費另計，等店家回覆', { size: 'xs', color: CARD_COLOR.stem, align: 'end', margin: 'sm' }));
-    body.push(fBox('vertical', info, { spacing: 'sm', paddingAll: '12px', cornerRadius: '8px', backgroundColor: CARD_COLOR.table }));
     return {
       type: 'flex',
-      altText: `${CFG.shopName}訂單：${d.name}，${cartCount()} 件，${money(cartTotal())}`, // 通知和聊天列表只顯示這行
+      // 通知和聊天列表只顯示這行
+      altText: `${CFG.shopName}訂單${m.orderNo ? ` ${m.orderNo}` : ''}：${pr.name}，${pr.lines.reduce((s, l) => s + l.qty, 0)} 件，${money(pr.total)}`,
       contents: { type: 'bubble', body: fBox('vertical', body, { spacing: 'lg', paddingAll: '20px' }) },
     };
   }
-  function tryBuildOrderCard(d) {
-    try { return buildOrderCard(d); } catch (ex) { console.warn('[jiuhe] 訂單卡片做不出來，只送文字', ex); return null; }
+  function tryBuildOrderCard(pr, meta) {
+    try { return buildOrderCard(pr, meta); } catch (ex) { console.warn('[jiuhe] 訂單卡片做不出來，只送文字', ex); return null; }
   }
   async function sendOrderCard(card) {
     if (!card) return;
@@ -351,6 +540,43 @@
     } catch (ex) {
       console.warn('[jiuhe] 訂單卡片沒送出（文字訂單已經送到，不影響）', ex);
     }
+  }
+
+  /* ---------- 後台記訂單 ---------- */
+  // 回傳後台的結果；網路壞掉、拿不到 LINE 身分時回傳 { ok: false, code }，交給呼叫的人決定怎麼辦
+  async function recordOrder(d) {
+    let idToken = null;
+    try { idToken = window.liff.getIDToken(); } catch (ex) { /* 沒開 openid 權限時拿不到 */ }
+    if (!idToken) return { ok: false, code: 'NO_TOKEN' };
+    const body = {
+      action: 'order',
+      requestId: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+      idToken,
+      items: state.cart.map((it) => ({ id: it.id, v: it.v, qty: it.qty })),
+      addons: addonEntries().map((id) => ({ id, qty: state.addons[id] })),
+      name: d.name, phone: d.phone, pickup: d.pickup.id, address: d.address, payment: d.payment, note: d.note,
+    };
+    try {
+      // 不設 Content-Type（預設 text/plain）：瀏覽器才不會先送 CORS 預檢，Apps Script 不處理預檢
+      const res = await withTimeout(fetch(CFG.BACKEND_URL, { method: 'POST', body: JSON.stringify(body) }), 15000);
+      const j = await res.json();
+      return j && typeof j === 'object' ? j : { ok: false, code: 'SERVER' };
+    } catch (ex) {
+      console.warn('[jiuhe] 訂單送不到後台', ex);
+      return { ok: false, code: 'NETWORK' };
+    }
+  }
+  // 後台說「這張單有問題」（售完、下架、資料不對）→ 不送出，讓客人改。其他失敗（網路、身分）→ 照樣送出
+  const BLOCKING = ['SOLD_OUT', 'NOT_FOUND', 'INVALID'];
+
+  async function refreshAfterReject(soldOutId) {
+    await loadCatalog();
+    state.cart = state.cart.filter((it) => it.id !== soldOutId && BY_ID.has(it.id) && !BY_ID.get(it.id).soldOut && BY_ID.get(it.id).variants[it.v]);
+    saveCart();
+    renderList();
+    renderPickups();
+    renderCart();
+    renderOrderItems();
   }
 
   form.addEventListener('submit', async (e) => {
@@ -369,21 +595,43 @@
     btn.textContent = '傳送中…';
     let text = '';
     try {
-      await ready; // LIFF 還在初始化就等它，不要用還沒確定的狀態決定怎麼送
-      text = buildOrderText(d);
+      await ready; // LIFF 和茶單還在載入就等，不要用還沒確定的狀態決定怎麼送
+      let priced = priceLocal(d);
+      text = buildOrderText(priced);
       if (state.mode === 'demo') { showResult('preview', text); return; }
       if (!state.canSend) { showResult('fallback', text); return; }
-      const card = tryBuildOrderCard(d); // 卡片要用購物車內容，一定要在清空之前做
+
+      const meta = {};
+      if (CFG.BACKEND_URL) {
+        btn.textContent = '記錄訂單中…';
+        const r = await recordOrder(d);
+        if (r.ok && r.orderNo && Array.isArray(r.lines)) {
+          priced = r; // 用後台算的金額（試算表的價格）
+          meta.orderNo = r.orderNo;
+        } else if (BLOCKING.includes(r.code)) {
+          await refreshAfterReject(r.code === 'SOLD_OUT' ? r.id : null);
+          showFormError({ msg: r.message || '訂單有變動，請確認後再送出。' });
+          return;
+        } else {
+          meta.unrecorded = true;
+          console.warn('[jiuhe] 後台沒記到這張訂單，照樣傳到聊天室', r);
+        }
+        btn.textContent = '傳送中…';
+      }
+      text = buildOrderText(priced, meta);
+      const card = tryBuildOrderCard(priced, meta);
       await window.liff.sendMessages([{ type: 'text', text }]);
       // 文字那則 resolve 才算下單成功，這時才清空；失敗就保留，客人不用重挑
       state.cart = [];
+      state.addons = {};
       saveCart();
+      saveAddons();
       renderCart();
       form.elements.namedItem('note').value = '';
       await sendOrderCard(card); // 卡片失敗不會丟錯（見 sendOrderCard），一定會走到「已傳送」
-      showResult('sent', text);
+      showResult('sent', text, null, meta.orderNo);
     } catch (ex) {
-      console.error('[jiuhe] sendMessages 失敗', ex);
+      console.error('[jiuhe] 送出失敗', ex);
       showResult('failed', text, ex);
     } finally {
       state.sending = false;
@@ -393,9 +641,9 @@
   });
 
   /* ---------- 結果面板 ---------- */
-  function showResult(kind, text, ex) {
+  function showResult(kind, text, ex, orderNo) {
     const copy = {
-      sent: ['訂單已傳送', '店家會在聊天室回覆確認金額和取貨時間。'],
+      sent: ['訂單已傳送', `${orderNo ? `訂單編號 ${esc(orderNo)}。` : ''}店家會在聊天室回覆確認金額和取貨時間。`],
       preview: ['訂單預覽', '預覽模式：還沒設定 LIFF ID，這份訂單不會送出。下面是店家會收到的訊息。'],
       fallback: ['改用聊天室傳送', '這個網頁不是從店家的 LINE 聊天室打開的，沒辦法直接送出。請把下面的內容傳到究喝茶莊的聊天室。'],
       failed: ['訂單沒有送出', `LINE 回傳錯誤（${esc((ex && (ex.code || ex.message)) || '未知')}）。訂單還在，可以把下面的內容自己傳到聊天室。`],
@@ -452,9 +700,6 @@
   });
 
   /* ---------- LIFF 初始化 ---------- */
-  function withTimeout(promise, ms) {
-    return Promise.race([promise, new Promise((_, rej) => setTimeout(() => rej(new Error('逾時')), ms))]);
-  }
   async function initLiff() {
     if (!CFG.LIFF_ID) { state.mode = 'demo'; return; }
     if (!window.liff) { state.mode = 'error'; state.initError = 'LINE SDK 沒有載入'; return; }
@@ -497,7 +742,18 @@
   $('#shop-phone').textContent = CFG.phone;
   $('#shop-phone').href = 'tel:' + CFG.phone.replace(/\D/g, '');
   $('#sample-note').hidden = !window.SAMPLE_DATA;
-  renderList();
-  renderCart();
-  const ready = initLiff().catch((ex) => { state.mode = 'error'; state.initError = String(ex); }).finally(renderModeNote);
+  setProducts(window.PRODUCTS || []);
+  setAddons([]);
+  PICKUPS = localPickups();
+  if (CFG.BACKEND_URL) $('#tea-list').innerHTML = '<li class="list-loading">茶單載入中…</li>';
+  const catalogReady = loadCatalog().then(() => {
+    state.cart = loadCart();
+    state.addons = loadAddons();
+    renderNotice();
+    renderList();
+    renderPickups();
+    renderCart();
+  });
+  const liffReady = initLiff().catch((ex) => { state.mode = 'error'; state.initError = String(ex); }).finally(renderModeNote);
+  const ready = Promise.all([catalogReady, liffReady]);
 })();

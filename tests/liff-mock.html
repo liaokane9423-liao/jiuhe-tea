@@ -10,7 +10,7 @@
     .then((html) => {
       html = html
         .replace('https://static.line-scdn.net/liff/edge/2/sdk.js', 'liff-mock.js')
-        .replace('<script defer src="js/app.js">', '<script src="mock-config.js"><\/script><script src="js/app.js">') // <\/ 不能省，不然會提早結束這段 script
+        .replace('<script defer src="js/app.js">', '<script src="mock-config.js"><\/script><script src="backend-mock.js"><\/script><script src="js/app.js">') // <\/ 不能省，不然會提早結束這段 script
         .replace(/ defer /g, ' ')
         // 加 ?t= 防快取：2026-12-08 實測瀏覽器會拿快取的舊 app.js，改完程式測到的還是舊版
         .replace(/(src|href)="(js|css)\/([^"]+)"/g, (m, attr, dir, file) => `${attr}="../${dir}/${file}?t=${Date.now()}"`);

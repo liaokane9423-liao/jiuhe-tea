@@ -18,6 +18,7 @@
 | `js/app.js` | 主程式 | 不用 |
 | `css/style.css` | 樣式 | 不用 |
 | `tests/` | 用假 LINE 環境測送出流程 | 不用（不會影響正式網頁） |
+| `backend/` | 後台（Google 試算表＋Apps Script），部署步驟在 `backend/README.md` | 改了要重新部署 |
 
 ## 本機預覽
 
@@ -34,6 +35,9 @@ cd ~/Projects/jiuhe-tea && python3 -m http.server 8766 --bind 127.0.0.1
 
 - http://127.0.0.1:8766/tests/liff-mock.html：模擬從聊天室打開、送出成功（先文字、再卡片），訂單清空，出現「回到聊天室」
 - http://127.0.0.1:8766/tests/liff-mock.html?cardfail=1：模擬只有卡片被 LINE 退件，文字照常送出，一樣算成功、訂單清空
+- http://127.0.0.1:8766/tests/liff-mock.html?backend=ok：加上假後台（用真的 `backend/Code.gs` 算），茶單從後台讀、訂單有編號、金額照後台算。
+  其他情況：`?backend=soldout`、`?backend=down`、`?backend=auth`、`?notoken=1`，說明在 `tests/backend-mock.js` 開頭
+- 後台的計算：`node tests/backend.test.js`
 - http://127.0.0.1:8766/tests/liff-mock.html?fail=1：模擬 LINE 回傳錯誤，訂單要保留，給「複製／開啟聊天室」
 - http://127.0.0.1:8766/tests/liff-mock.html?ctx=external：模擬在 LINE 裡打開、但不是從聊天室打開，改用複製
 - http://127.0.0.1:8766/tests/liff-mock.html?browser=1：模擬一般瀏覽器或 LINE 內建瀏覽器，不初始化 LIFF、不登入，改用複製
@@ -43,6 +47,7 @@ cd ~/Projects/jiuhe-tea && python3 -m http.server 8766 --bind 127.0.0.1
 也用真的 LINE SDK（2.32.1）確認電腦瀏覽器打開不會被帶去登入。
 2026-12-09 加了訂單卡片後重測：成功、只有卡片被退件、整個失敗（文字送失敗就不送卡片，訂單保留）、LINE 外打開，都照預期。
 卡片的 JSON 貼到 LINE 官方的 Flex Message Simulator（developers.line.biz/flex-simulator）檢查過，格式正確、畫得出來。
+2026-12-10 加了後台後重測：有後台（正常、送出時剛好售完、後台連不上、拿不到 LINE 身分）、LINE 外打開、沒有後台，都照預期；後台計算 9 項測試通過。
 2026-12-09 換成店裡茶單（21 款茶＋3 款茶包）後重測下單：代號有寫進訂單文字和卡片；也測了手機拿到快取的舊 index.html、配新 app.js 時頁面不會壞。
 
 ## 上線步驟
