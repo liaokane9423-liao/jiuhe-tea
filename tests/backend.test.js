@@ -116,6 +116,22 @@ test('運費：有填運費就算、滿額免運', () => {
   assert.strictEqual(priceOrder(c, o).shipping, 0);
 });
 
+test('庫存填 0 就售完，空白照舊、填數字照賣', () => {
+  const t = tables();
+  const row = t.products.find((r) => r['系統代號'] === 'a-fushou-lishan');
+  assert.strictEqual(buildCatalog(t).products.find((p) => p.id === 'a-fushou-lishan').soldOut, false, '沒有庫存欄 = 照舊');
+  row['庫存'] = '';
+  assert.strictEqual(buildCatalog(t).products.find((p) => p.id === 'a-fushou-lishan').soldOut, false, '空白 = 不限量');
+  row['庫存'] = 5;
+  assert.strictEqual(buildCatalog(t).products.find((p) => p.id === 'a-fushou-lishan').soldOut, false);
+  row['庫存'] = 0;
+  const c = buildCatalog(t);
+  assert.strictEqual(c.products.find((p) => p.id === 'a-fushou-lishan').soldOut, true, '0 = 售完');
+  assert.strictEqual(priceOrder(c, baseOrder()).code, 'SOLD_OUT', '庫存 0 不能下單');
+  row['庫存'] = '0';
+  assert.strictEqual(buildCatalog(t).products.find((p) => p.id === 'a-fushou-lishan').soldOut, true, '文字的 0 也算');
+});
+
 test('售完、下架、亂填的訂單會被擋下來', () => {
   const t = tables();
   t.products.find((r) => r['系統代號'] === 'a-fushou-lishan')['售完'] = true;

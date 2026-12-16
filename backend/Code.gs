@@ -75,7 +75,7 @@ function buildCatalog(tables) {
       name,
       group: text_(r['區塊']) === '茶包' ? 'bag' : 'tea',
       star: truthy_(r['推薦★'] !== undefined ? r['推薦★'] : r['推薦']),
-      soldOut: truthy_(r['售完']),
+      soldOut: truthy_(r['售完']) || (num_(r['庫存']) !== null && num_(r['庫存']) <= 0), // 庫存空白 = 不限量；填 0 = 售完
       origin: text_(r['產地']),
       ferment: text_(r['發酵']),
       roast: text_(r['烘焙']),
