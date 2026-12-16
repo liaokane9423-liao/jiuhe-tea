@@ -91,9 +91,29 @@
           <span class="field-label">寄送地址</span>
           <input name="address" autocomplete="street-address" maxlength="100">
         </label>
+        <!-- 超商取貨：在綠界的門市地圖選門市（後台有設定綠界物流才會出現） -->
+        <div class="field" id="cvs-field" hidden>
+          <span class="field-label">取貨門市</span>
+          <p class="cvs-store" id="cvs-store">還沒選門市</p>
+          <button type="button" class="btn btn-light" id="cvs-pick">選擇取貨門市</button>
+          <p class="hint">超商取貨要對證件：姓名請填取貨人的真實姓名，電話請填手機，到貨時超商會傳簡訊。</p>
+        </div>
         <fieldset class="field">
           <legend class="field-label">付款方式</legend>
           <div class="chips" id="payment-options"></div>
+        </fieldset>
+        <!-- 電子發票（後台有設定綠界電子發票才會出現） -->
+        <fieldset class="field" id="invoice-field" hidden>
+          <legend class="field-label">電子發票</legend>
+          <div class="chips" id="invoice-options">
+            <label class="chip"><input type="radio" name="invoiceType" value="member" checked><span>存在綠界會員載具</span></label>
+            <label class="chip"><input type="radio" name="invoiceType" value="mobile"><span>手機條碼</span></label>
+            <label class="chip"><input type="radio" name="invoiceType" value="company"><span>公司統編</span></label>
+          </div>
+          <input name="carrier" id="invoice-carrier" maxlength="8" placeholder="手機條碼，例如 /ABC1234" autocapitalize="characters" hidden>
+          <input name="taxId" id="invoice-taxid" maxlength="8" inputmode="numeric" placeholder="統一編號 8 碼" hidden>
+          <input name="taxTitle" id="invoice-title" maxlength="60" placeholder="公司抬頭" hidden>
+          <p class="hint">付款後開立，用你填的電話號碼存在綠界的會員載具，中獎會通知你。</p>
         </fieldset>
         <label class="field">
           <span class="field-label">備註（選填）</span>

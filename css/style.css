@@ -358,3 +358,8 @@ dialog.sheet::backdrop { background: rgba(31, 42, 28, 0.45); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* 超商取貨門市、電子發票 */
+.cvs-store { margin: 0 0 10px; font-size: 0.9375rem; }
+.cvs-store.is-empty { color: var(--stem); }
+#invoice-field > input { margin-top: 10px; }

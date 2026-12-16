@@ -29,6 +29,11 @@
   };
   window.liff = {
     isInClient: () => inClient,
+    openWindow: (opts) => {
+      needInit('openWindow');
+      calls.push('openWindow');
+      (window.__opened = window.__opened || []).push(opts);
+    },
     init: async (opts) => {
       calls.push('init');
       window.__initOpts = opts;

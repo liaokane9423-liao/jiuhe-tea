@@ -29,9 +29,17 @@
   let ADDON_BY_ID = new Map();
   let PICKUPS = [];
   let ANNOUNCEMENT = '';
+  let INVOICE = false; // 後台有設定綠界電子發票 → 表單多問發票要怎麼開
+
+  // 超商取貨（綠界物流）。代號跟 backend/Code.gs 的 CVS_NAMES 一樣
+  const CVS_NAMES = { UNIMARTC2C: '7-11', FAMIC2C: '全家', HILIFEC2C: '萊爾富' };
+  const CVS_COD = '超商取貨付款';
+  const cvsNameOk = (n) => /^[\u3400-\u9fff]{2,5}$/.test(n) || /^[A-Za-z]{4,10}$/.test(n);
+  const storeText = (st) => `${CVS_NAMES[st.sub]} ${st.name}門市（${st.id}）${st.address}`;
 
   const state = {
     cart: [], addons: {}, mode: 'demo', canSend: false, profile: null, initError: '', sending: false, catalogSource: 'local',
+    cvsStore: null, // 客人在綠界地圖選好的門市 { sub, id, name, address }（不存到手機裡）
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -74,6 +82,8 @@
     setAddons((c.addons || []).filter((a) => a && a.id && a.name && a.price >= 0));
     const pickups = (c.pickups || []).filter((k) => k && k.id && k.label && Array.isArray(k.payments) && k.payments.length);
     PICKUPS = pickups.length ? pickups : localPickups();
+    PICKUPS.forEach((k) => { if (!CVS_NAMES[k.cvs]) k.cvs = ''; });
+    INVOICE = c.invoice === true;
     ANNOUNCEMENT = typeof c.announcement === 'string' ? c.announcement : '';
     if (c.warnings && c.warnings.length) console.warn('[jiuhe] 後台茶單有幾列被跳過：', c.warnings);
   }
@@ -317,7 +327,7 @@
   function totalRows(pr) {
     const rows = [['茶葉合計', money(pr.subtotal)]];
     if (pr.addonTotal) rows.push(['加價購', money(pr.addonTotal)]);
-    if (pr.needsAddress) rows.push(['運費', pr.shipping === null ? '另計，等店家回覆' : pr.shipping === 0 ? '免運' : money(pr.shipping)]);
+    if (pr.needsAddress || pr.cvs) rows.push(['運費', pr.shipping === null ? '另計，等店家回覆' : pr.shipping === 0 ? '免運' : money(pr.shipping)]);
     if (rows.length > 1) rows.push(['總計', money(pr.total) + (pr.needsAddress && pr.shipping === null ? '（不含運費）' : '')]);
     return rows;
   }
@@ -378,6 +388,11 @@
   function onPickupChange() {
     const opt = currentPickup();
     $('#address-field').hidden = !opt.needsAddress;
+    // 手機可能還留著舊版的 index.html（沒有這兩塊），找不到就跳過，不能讓整頁壞掉
+    if ($('#cvs-field')) $('#cvs-field').hidden = !opt.cvs;
+    if (state.cvsStore && state.cvsStore.sub !== opt.cvs) state.cvsStore = null;
+    renderCvsStore();
+    if ($('#invoice-field')) $('#invoice-field').hidden = !INVOICE;
     $('#pickup-note').hidden = !opt.note;
     $('#pickup-note').textContent = opt.note || '';
     const prev = form.elements.namedItem('payment');
@@ -387,6 +402,81 @@
     if (state.cart.length) renderTotals();
   }
   $('#pickup-options').addEventListener('change', onPickupChange);
+
+  /* ---------- 超商門市（綠界地圖） ----------
+   * 綠界的地圖要用 POST 打開，所以先開後台的一個小頁面（它再送客人去綠界地圖）。
+   * 客人選好門市，綠界把門市送回後台；這裡每幾秒問後台一次，拿到就填上。 */
+  let cvsPoll = null;
+  function renderCvsStore() {
+    const el = $('#cvs-store');
+    if (!el) return;
+    const st = state.cvsStore;
+    el.textContent = st ? storeText(st) : '還沒選門市';
+    el.classList.toggle('is-empty', !st);
+    $('#cvs-pick').textContent = st ? '換一間門市' : '選擇取貨門市';
+  }
+  function stopCvsPoll() {
+    if (cvsPoll) clearInterval(cvsPoll.timer);
+    document.removeEventListener('visibilitychange', cvsPoll ? cvsPoll.check : null);
+    cvsPoll = null;
+  }
+  if ($('#cvs-pick')) $('#cvs-pick').addEventListener('click', () => {
+    const opt = currentPickup();
+    if (!opt.cvs || !CFG.BACKEND_URL) return;
+    stopCvsPoll();
+    const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => 'abcdefghijkmnpqrstuvwxyz23456789'[b % 32]).join('');
+    const pay = form.elements.namedItem('payment');
+    const url = `${CFG.BACKEND_URL}?action=cvsmap&sub=${opt.cvs}&token=${token}&cod=${pay && pay.value === CVS_COD ? 'Y' : 'N'}`;
+    if (window.liff && state.mode === 'liff' && window.liff.isInClient()) window.liff.openWindow({ url, external: false });
+    else window.open(url, '_blank');
+    const started = Date.now();
+    const check = async () => {
+      if (!cvsPoll || cvsPoll.busy) return;
+      if (Date.now() - started > 15 * 60 * 1000) { stopCvsPoll(); return; }
+      cvsPoll.busy = true;
+      try {
+        const res = await fetch(`${CFG.BACKEND_URL}?action=cvsStore&token=${token}`, { cache: 'no-store' });
+        const j = await res.json();
+        const st = j && j.ok && j.store;
+        if (st && st.sub === currentPickup().cvs && CVS_NAMES[st.sub] && /^[0-9A-Za-z]{3,9}$/.test(st.id)) {
+          state.cvsStore = { sub: st.sub, id: String(st.id), name: String(st.name || '').slice(0, 20), address: String(st.address || '').slice(0, 60) };
+          stopCvsPoll();
+          renderCvsStore();
+          hideFormError();
+          return;
+        }
+      } catch (ex) { /* 網路斷一下沒關係，下次再問 */ }
+      if (cvsPoll) cvsPoll.busy = false;
+    };
+    cvsPoll = { timer: setInterval(check, 3000), check, busy: false };
+    document.addEventListener('visibilitychange', check);
+  });
+
+  /* ---------- 電子發票 ---------- */
+  function onInvoiceChange() {
+    const t = form.elements.namedItem('invoiceType');
+    const type = t ? t.value : 'member';
+    $('#invoice-carrier').hidden = type !== 'mobile';
+    $('#invoice-taxid').hidden = type !== 'company';
+    $('#invoice-title').hidden = type !== 'company';
+  }
+  if ($('#invoice-options')) $('#invoice-options').addEventListener('change', onInvoiceChange);
+  function readInvoice() {
+    if (!INVOICE || !form.elements.namedItem('invoiceType')) return null;
+    const f = form.elements;
+    const type = f.namedItem('invoiceType').value || 'member';
+    if (type === 'mobile') return { type, carrier: f.namedItem('carrier').value.trim().toUpperCase() };
+    if (type === 'company') return { type, taxId: f.namedItem('taxId').value.trim(), title: f.namedItem('taxTitle').value.trim().slice(0, 60) };
+    return { type };
+  }
+  // 給客人和店家看的發票文字（後台記的是「待開｜…」，前面那段拿掉）
+  function invoiceText(inv) {
+    if (!inv) return '';
+    if (typeof inv === 'string') return inv.replace(/^待開｜/, '');
+    if (inv.type === 'mobile') return `手機條碼｜${inv.carrier}`;
+    if (inv.type === 'company') return `統編｜${inv.taxId}｜${inv.title}`;
+    return '會員載具';
+  }
 
   function readForm() {
     const f = form.elements;
@@ -398,6 +488,8 @@
       address: f.namedItem('address').value.trim().slice(0, CFG.limits.addressMax),
       payment: pay ? pay.value : '',
       note: f.namedItem('note').value.trim().slice(0, CFG.limits.noteMax),
+      cvsStore: currentPickup().cvs ? state.cvsStore : null,
+      invoice: readInvoice(),
     };
   }
   function validate(d) {
@@ -407,6 +499,16 @@
     if (!/^0\d{8,9}$/.test(d.phone)) return { msg: '電話格式不對，請填含區碼的數字，例如 0912345678。', field: 'phone' };
     if (d.pickup.needsAddress && d.address.length < 6) return { msg: '宅配要填完整的寄送地址。', field: 'address' };
     if (!d.pickup.payments.includes(d.payment)) return { msg: '請選付款方式。' };
+    if (d.pickup.cvs) {
+      if (!cvsNameOk(d.name)) return { msg: '超商取貨要填取貨人的真實姓名（中文 2 到 5 個字，或英文 4 到 10 個字母，不要有空白），取貨時要對證件。', field: 'name' };
+      if (!/^09\d{8}$/.test(d.phone)) return { msg: '超商取貨要填手機號碼（09 開頭 10 碼），到貨時超商會傳簡訊。', field: 'phone' };
+      if (!d.cvsStore) return { msg: '請按「選擇取貨門市」選一間門市。' };
+    }
+    if (d.invoice && d.invoice.type === 'mobile' && !/^\/[0-9A-Z+\-.]{7}$/.test(d.invoice.carrier)) return { msg: '手機條碼是 / 開頭加 7 個英數字，例如 /ABC1234。', field: 'carrier' };
+    if (d.invoice && d.invoice.type === 'company') {
+      if (!/^\d{8}$/.test(d.invoice.taxId)) return { msg: '統一編號是 8 碼數字。', field: 'taxId' };
+      if (!d.invoice.title) return { msg: '要打統編的話，請填公司抬頭。', field: 'taxTitle' };
+    }
     return null;
   }
   function showFormError(err) {
@@ -437,7 +539,8 @@
     return {
       ok: true, lines, addonLines, subtotal, addonTotal: addons, shipping, total: subtotal + addons + (shipping || 0),
       pickup: k.label, needsAddress: k.needsAddress, payment: d.payment, name: d.name, phone: d.phone,
-      address: k.needsAddress ? d.address : '', note: d.note,
+      address: k.cvs && d.cvsStore ? storeText(d.cvsStore) : k.needsAddress ? d.address : '', note: d.note,
+      cvs: k.cvs && d.cvsStore ? d.cvsStore : null, invoice: d.invoice || null,
     };
   }
 
@@ -448,7 +551,10 @@
     if (m.orderNo) lines.push(`訂單編號：${m.orderNo}`);
     lines.push(`姓名：${pr.name}`, `電話：${pr.phone}`, `取貨：${pr.pickup}`);
     if (pr.needsAddress) lines.push(`地址：${pr.address}`);
-    lines.push(`付款：${pr.payment}`, '────────');
+    if (pr.cvs) lines.push(`門市：${pr.address}`);
+    lines.push(`付款：${pr.payment}`);
+    if (pr.invoice) lines.push(`發票：${invoiceText(pr.invoice)}`);
+    lines.push('────────');
     pr.lines.forEach((l) => lines.push(`${l.name} ${l.label} ×${l.qty}　${money(l.amount)}`));
     if (pr.addonLines.length) {
       lines.push('（加價購）');
@@ -513,7 +619,9 @@
     });
     const info = [fInfo('姓名', pr.name), fInfo('電話', pr.phone), fInfo('取貨', pr.pickup)];
     if (pr.needsAddress) info.push(fInfo('地址', pr.address));
+    if (pr.cvs) info.push(fInfo('門市', pr.address));
     info.push(fInfo('付款', pr.payment));
+    if (pr.invoice) info.push(fInfo('發票', invoiceText(pr.invoice)));
     if (pr.note) info.push(fInfo('備註', pr.note));
     const body = [
       fBox('baseline', [
@@ -561,6 +669,8 @@
       addons: addonEntries().map((id) => ({ id, qty: state.addons[id] })),
       name: d.name, phone: d.phone, pickup: d.pickup.id, address: d.address, payment: d.payment, note: d.note,
     };
+    if (d.cvsStore) body.cvsStore = d.cvsStore;
+    if (d.invoice) body.invoice = d.invoice;
     try {
       // 不設 Content-Type（預設 text/plain）：瀏覽器才不會先送 CORS 預檢，Apps Script 不處理預檢
       const res = await withTimeout(fetch(CFG.BACKEND_URL, { method: 'POST', body: JSON.stringify(body) }), 15000);

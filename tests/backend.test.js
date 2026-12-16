@@ -235,4 +235,111 @@ test('綠界通知：付款成功、模擬付款、ATM 取號、金額不符、�
   assert.ok(/^付款沒成功/.test(ecpayNotifyStatus(Object.assign({}, ok, { RtnCode: '10100058', RtnMsg: '付款失敗' }), { total: 750, status: '等待線上付款' }).status));
 });
 
+/* ---------- 電子發票、超商取貨 ---------- */
+const invoiceChoice = run('invoiceChoice');
+const taxIdOk = run('taxIdOk');
+const invoiceItemsFromText = run('invoiceItemsFromText');
+const buildInvoiceData = run('buildInvoiceData');
+const buildShipmentFields = run('buildShipmentFields');
+const parseShipmentReply = run('parseShipmentReply');
+const shipmentStatusText = run('shipmentStatusText');
+const aesEnc = run('ecpayAesEncrypt');
+const aesDec = run('ecpayAesDecrypt');
+const plain = (o) => JSON.parse(JSON.stringify(o));
+
+test('電子發票加密：跟官方文件「加解密機制」的範例一樣，解得回來', () => {
+  const enc = aesEnc('{"Name":"Test","ID":"A123456789"}', 'ejCk326UnaZWKisg', 'q9jcZX8Ib9LM8wYk'); // 函式自己會先 URL encode
+  assert.strictEqual(enc, 'uvI4yrErM37XNQkXGAgRgJAgHn2t72jahaMZzYhWL1HmvH4WV18VJDP2i9pTbC+tby5nxVExLLFyAkbjbS2Dvg==');
+  assert.strictEqual(aesDec(enc, 'ejCk326UnaZWKisg', 'q9jcZX8Ib9LM8wYk'), '{"Name":"Test","ID":"A123456789"}');
+  // 中文、長字串也要跟 node 的 AES 一樣
+  const str = JSON.stringify({ ItemName: '福壽梨山茶 四兩', n: 'x'.repeat(100) });
+  const c = crypto.createCipheriv('aes-128-cbc', 'ejCk326UnaZWKisg', 'q9jcZX8Ib9LM8wYk');
+  const enc2 = aesEnc(str, 'ejCk326UnaZWKisg', 'q9jcZX8Ib9LM8wYk');
+  assert.strictEqual(enc2, c.update(encodeURIComponent(str), 'utf8', 'base64') + c.final('base64'));
+  assert.strictEqual(aesDec(enc2, 'ejCk326UnaZWKisg', 'q9jcZX8Ib9LM8wYk'), str);
+});
+
+test('發票選項：會員載具、手機條碼、統編（含檢查碼）', () => {
+  assert.strictEqual(invoiceChoice({}).text, '待開｜會員載具');
+  assert.strictEqual(invoiceChoice({ type: 'mobile', carrier: '/abc1234' }).text, '待開｜手機條碼｜/ABC1234');
+  assert.strictEqual(invoiceChoice({ type: 'mobile', carrier: 'ABC1234' }).ok, false);
+  assert.strictEqual(invoiceChoice({ type: 'company', taxId: '04595257', title: '測試有限公司' }).text, '待開｜統編｜04595257｜測試有限公司');
+  assert.strictEqual(invoiceChoice({ type: 'company', taxId: '12345678', title: '測試' }).ok, false);
+  assert.strictEqual(invoiceChoice({ type: 'company', taxId: '04595257', title: '' }).ok, false);
+  assert.strictEqual(taxIdOk('10458575'), true); // 第 7 碼是 7 的特例
+});
+
+test('發票內容：從訂單的品項文字算，單價 × 數量要等於金額，加總等於訂單總額', () => {
+  const items = plain(invoiceItemsFromText('A 福壽梨山茶 四兩 ×2 $1500\nB 杉林溪 四兩 ×1 $400', '禮盒（黑） ×1 $50', 60));
+  assert.deepStrictEqual(items.map((i) => i.name), ['A 福壽梨山茶 四兩', 'B 杉林溪 四兩', '禮盒（黑）', '運費']);
+  const r = plain(buildInvoiceData({ merchantId: '2000132', relateNumber: 'JH2612160011A2B', row: { name: '王小明', phone: '0912345678', invoice: '待開｜會員載具', items, total: 2010 } }));
+  assert.ok(r.data, r.error);
+  assert.strictEqual(r.data.SalesAmount, 2010);
+  r.data.Items.forEach((it) => assert.strictEqual(it.ItemPrice * it.ItemCount, it.ItemAmount));
+  assert.strictEqual(r.data.Items.reduce((s, it) => s + it.ItemAmount, 0), 2010);
+  assert.strictEqual(String(r.data.CarrierType), '1');
+  const m = plain(buildInvoiceData({ merchantId: '2000132', relateNumber: 'X', row: { name: '王小明', phone: '0912345678', invoice: '待開｜手機條碼｜/ABC1234', items, total: 2010 } }));
+  assert.strictEqual(String(m.data.CarrierType), '3');
+  assert.strictEqual(m.data.CarrierNum, '/ABC1234');
+  const c = plain(buildInvoiceData({ merchantId: '2000132', relateNumber: 'X', row: { name: '王小明', phone: '0912345678', invoice: '待開｜統編｜04595257｜測試有限公司', items, total: 2010 } }));
+  assert.strictEqual(c.data.CustomerIdentifier, '04595257');
+  assert.strictEqual(c.data.CustomerName, '測試有限公司');
+  // 金額對不上（品項被改過）→ 不開
+  assert.ok(buildInvoiceData({ merchantId: '2000132', relateNumber: 'X', row: { name: '王小明', phone: '0912345678', invoice: '待開｜會員載具', items, total: 9999 } }).error);
+});
+
+const cvsCatalog = (invoice) => {
+  const c = buildCatalog(Object.assign(tables(), {
+    pickups: [
+      { 上架: true, 名稱: '7-11 取貨', 需要地址: false, 付款方式: '超商取貨付款、線上刷卡', 運費: 60, 滿多少免運: '', 超商: '7-11', 系統代號: 'cvs711' },
+      { 上架: true, 名稱: '到店自取', 需要地址: false, 付款方式: '到店付款、超商取貨付款', 運費: 0, 滿多少免運: '', 系統代號: 'store' },
+      { 上架: true, 名稱: '奇怪超商', 需要地址: false, 付款方式: '到店付款', 運費: 0, 超商: 'OK', 系統代號: 'okmart' },
+    ],
+  }));
+  c.invoice = !!invoice;
+  return c;
+};
+const cvsOrder = (o) => Object.assign(baseOrder(), { pickup: 'cvs711', payment: '超商取貨付款', name: '王小明', cvsStore: { sub: 'UNIMARTC2C', id: '131386', name: '建盛', address: '台北市南港區三重路 23 號' } }, o || {});
+
+test('超商取貨：試算表填「超商」才算、超商取貨付款只能配超商、不認得的超商先不顯示', () => {
+  const c = cvsCatalog();
+  assert.deepStrictEqual(plain(c.pickups.map((k) => k.id)), ['cvs711']);
+  assert.strictEqual(c.pickups[0].cvs, 'UNIMARTC2C');
+  assert.strictEqual(c.pickups[0].needsAddress, false);
+  assert.strictEqual(c.warnings.length, 2);
+});
+
+test('超商取貨下單：要真實姓名、手機、門市；門市寫進地址；發票選項有開才檢查', () => {
+  const ok = priceOrder(cvsCatalog(), cvsOrder());
+  assert.strictEqual(ok.ok, true, ok.message);
+  assert.strictEqual(ok.address, '7-11 建盛門市（131386）台北市南港區三重路 23 號');
+  assert.strictEqual(ok.shipping, 60);
+  assert.strictEqual(ok.invoice, '');
+  assert.strictEqual(priceOrder(cvsCatalog(), cvsOrder({ name: '王 小明' })).ok, false);
+  assert.strictEqual(priceOrder(cvsCatalog(), cvsOrder({ phone: '073456789' })).ok, false);
+  assert.strictEqual(priceOrder(cvsCatalog(), cvsOrder({ cvsStore: null })).ok, false);
+  assert.strictEqual(priceOrder(cvsCatalog(), cvsOrder({ cvsStore: { sub: 'FAMIC2C', id: '006598', name: '全家' } })).ok, false);
+  assert.strictEqual(priceOrder(cvsCatalog(true), cvsOrder()).invoice, '待開｜會員載具');
+  assert.strictEqual(priceOrder(cvsCatalog(true), cvsOrder({ invoice: { type: 'mobile', carrier: 'bad' } })).ok, false);
+});
+
+test('超商寄件單：代收貨款金額、寄件人、門市代號；回應和狀態通知看得懂', () => {
+  const f = plain(buildShipmentFields({
+    merchantId: '2000933', tradeNo: 'JL2612160011A2B', now, row: { orderNo: '261216-001', total: 1960, name: '王小明', phone: '0912345678' },
+    cvs: { sub: 'UNIMARTC2C', id: '131386' }, sender: { name: '廖測試', phone: '0911222333' }, returnUrl: 'https://example.com/exec', collect: true,
+  }));
+  assert.strictEqual(f.MerchantTradeDate, '2026/12/16 09:05:07');
+  assert.strictEqual(f.GoodsAmount, '1960');
+  assert.strictEqual(f.CollectionAmount, '1960');
+  assert.strictEqual(f.IsCollection, 'Y');
+  assert.strictEqual(f.ReceiverStoreID, '131386');
+  const md5 = (x) => crypto.createHash('md5').update(x, 'utf8').digest('hex');
+  assert.match(ecpayCheckMac(f, 'XBERn1YOvpM9nfZc', 'h1ONHk4P4yqbl5LK', md5), /^[0-9A-F]{32}$/);
+  const r = plain(parseShipmentReply('1|MerchantID=2000933&AllPayLogisticsID=1718546&CVSPaymentNo=C9876543&CVSValidationNo=1234&RtnCode=300&RtnMsg=%E8%A8%82%E5%96%AE%E8%99%95%E7%90%86%E4%B8%AD'));
+  assert.strictEqual(r.AllPayLogisticsID, '1718546');
+  assert.strictEqual(parseShipmentReply('0|ReceiverName 格式錯誤'), null);
+  assert.strictEqual(shipmentStatusText(Object.assign({ LogisticsSubType: 'UNIMARTC2C' }, r)), '7-11｜寄件單已建立，等店家寄件｜寄件代碼 C9876543 1234｜綠界物流 1718546');
+  assert.ok(/客人已取貨/.test(shipmentStatusText({ RtnCode: '2067', LogisticsSubType: 'UNIMARTC2C', AllPayLogisticsID: '1718546' })));
+});
+
 console.log(`\n${passed} 項都通過`);

@@ -16,6 +16,15 @@
  *   - 特店編號、HashKey、HashIV 放在指令碼屬性（ECPAY_MERCHANT_ID／ECPAY_HASH_KEY／ECPAY_HASH_IV／ECPAY_ENV）。
  *     沒設定就不開線上付款。正式帳號下來後只要換這四個值（ECPAY_ENV 改成 prod），程式不用改。
  *
+ * 2026-12-16 再接綠界電子發票和超商取貨（一樣先用測試帳號）：
+ *   - 電子發票：線上付款成功後自動開給客人（存在客人選的載具：綠界會員載具／手機條碼／公司統編）。
+ *     到店、貨到付款的訂單，店家收到錢後在試算表選那一列 →「究喝茶莊 → 幫選取的訂單開發票」。
+ *     指令碼屬性 ECPAY_INVOICE_MERCHANT_ID／ECPAY_INVOICE_HASH_KEY／ECPAY_INVOICE_HASH_IV，沒填就不開發票、訂購頁不問發票。
+ *   - 超商取貨（店到店 C2C）：「取貨方式」分頁加一列，「超商」欄填 7-11、全家或萊爾富。客人在綠界的門市地圖選門市，
+ *     下單後自動建立寄件單（超商取貨付款是下單時建；線上付款是付完款才建），寄件代碼記在「訂單」的「物流」欄。
+ *     指令碼屬性 ECPAY_LOGISTICS_MERCHANT_ID／ECPAY_LOGISTICS_HASH_KEY／ECPAY_LOGISTICS_HASH_IV、
+ *     ECPAY_SENDER_NAME（寄件人真實姓名，中文 2–5 字）、ECPAY_SENDER_PHONE（寄件人手機）。沒填齊，超商取貨不會出現在訂購頁。
+ *
  * 下面分兩種函式：
  *   - 純計算（buildCatalog、priceOrder…）：不碰 Google 的服務，本機用 node 跑 tests/backend.test.js 測得到。
  *   - 結尾有底線的（doGet、placeOrder_…）：要用到試算表、網路，只能在 Apps Script 上跑。
@@ -40,6 +49,15 @@ const ECPAY_ENDPOINTS = {
 // 客人在綠界付完款按「返回商店」回到的地方（LINE 裡的訂購頁）。綠界不會在這裡帶付款結果，結果走伺服器通知
 const SHOP_BACK_URL = 'https://liff.line.me/2013072331-6jA0VJF6';
 const ATM_EXPIRE_DAYS = 3; // ATM 虛擬帳號幾天內要轉（綠界可以設 1–60 天）
+
+// 超商取貨：「取貨方式」分頁「超商」欄的字 → 綠界店到店（C2C）的代號
+const CVS_TYPES = { '7-11': 'UNIMARTC2C', '7-ELEVEN': 'UNIMARTC2C', 711: 'UNIMARTC2C', 統一超商: 'UNIMARTC2C', 全家: 'FAMIC2C', 萊爾富: 'HILIFEC2C' };
+const CVS_NAMES = { UNIMARTC2C: '7-11', FAMIC2C: '全家', HILIFEC2C: '萊爾富' };
+const CVS_COD = '超商取貨付款'; // 付款方式填這個字：客人到超商取貨時付錢（只有超商取貨可以選）
+const ECPAY_HOSTS = {
+  stage: { map: 'https://logistics-stage.ecpay.com.tw/Express/map', create: 'https://logistics-stage.ecpay.com.tw/Express/Create', invoice: 'https://einvoice-stage.ecpay.com.tw/B2CInvoice/Issue' },
+  prod: { map: 'https://logistics.ecpay.com.tw/Express/map', create: 'https://logistics.ecpay.com.tw/Express/Create', invoice: 'https://einvoice.ecpay.com.tw/B2CInvoice/Issue' },
+};
 
 /* ======================== 純計算（本機測得到） ======================== */
 
@@ -123,10 +141,15 @@ function buildCatalog(tables) {
     const freeOver = num_(r['滿多少免運']);
     if (Number.isNaN(fee) || Number.isNaN(freeOver)) { warnings.push(`取貨方式「${label}」的運費寫錯了（要填數字或留空），先不顯示`); return; }
     const id = text_(r['系統代號']) || autoId_('k', [label]);
+    const cvsText = text_(r['超商']).toUpperCase();
+    const cvs = cvsText ? CVS_TYPES[cvsText] || CVS_TYPES[text_(r['超商'])] : '';
+    if (cvsText && !cvs) { warnings.push(`取貨方式「${label}」的超商要填 7-11、全家或萊爾富，先不顯示`); return; }
+    if (!cvs && payments.indexOf(CVS_COD) >= 0) { warnings.push(`取貨方式「${label}」不是超商取貨，不能選「${CVS_COD}」，先不顯示`); return; }
     pickups.push({
       id,
       label,
-      needsAddress: truthy_(r['需要地址']),
+      cvs, // '' = 不是超商取貨；有值 = 客人要在綠界地圖選門市
+      needsAddress: !cvs && truthy_(r['需要地址']),
       payments,
       fee, // null = 運費另計（店家在聊天室回覆）
       freeOver, // null = 沒有滿額免運
@@ -187,7 +210,15 @@ function priceOrder(catalog, order) {
   if (!name || name.length > 20) return fail('INVALID', '請填姓名（20 個字以內）。');
   const phone = text_(o.phone).replace(/[\s()-]/g, '');
   if (!/^0\d{8,9}$/.test(phone)) return fail('INVALID', '電話格式不對，請填含區碼的數字，例如 0912345678。');
-  const address = pickup.needsAddress ? text_(o.address) : '';
+  let cvs = null;
+  if (pickup.cvs) {
+    if (!cvsNameOk(name)) return fail('INVALID', '超商取貨要填取貨人的真實姓名（中文 2 到 5 個字，或英文 4 到 10 個字母，不要有空白），取貨時要對證件。');
+    if (!/^09\d{8}$/.test(phone)) return fail('INVALID', '超商取貨要填手機號碼（09 開頭 10 碼），到貨時超商會傳簡訊。');
+    const st = o.cvsStore || {};
+    if (text_(st.sub) !== pickup.cvs || !/^[0-9A-Za-z]{3,9}$/.test(text_(st.id)) || !text_(st.name)) return fail('INVALID', '請選取貨門市。');
+    cvs = { sub: pickup.cvs, id: text_(st.id), name: text_(st.name).slice(0, 20), address: text_(st.address).slice(0, 60) };
+  }
+  const address = cvs ? `${CVS_NAMES[cvs.sub]} ${cvs.name}門市（${cvs.id}）${cvs.address}` : pickup.needsAddress ? text_(o.address) : '';
   if (pickup.needsAddress && (address.length < 6 || address.length > 100)) return fail('INVALID', '宅配要填完整的寄送地址。');
   const note = text_(o.note).slice(0, 200);
 
@@ -195,6 +226,14 @@ function priceOrder(catalog, order) {
   const addonTotal = addonLines.reduce((s, l) => s + l.amount, 0);
   let shipping = null; // null = 運費另計
   if (pickup.fee !== null) shipping = pickup.freeOver !== null && subtotal + addonTotal >= pickup.freeOver ? 0 : pickup.fee;
+  const total = subtotal + addonTotal + (shipping || 0);
+  if (cvs && total > 20000) return fail('INVALID', '超商取貨一張單最多 20,000 元，請分成兩張訂單。');
+  if (cvs && shipping === null) return fail('INVALID', '超商取貨的運費還沒設定，請選其他取貨方式。');
+  let invoice = null;
+  if (catalog.invoice) {
+    invoice = invoiceChoice(o.invoice);
+    if (!invoice.ok) return fail('INVALID', invoice.message);
+  }
   return {
     ok: true,
     lines,
@@ -202,8 +241,10 @@ function priceOrder(catalog, order) {
     subtotal,
     addonTotal,
     shipping,
-    total: subtotal + addonTotal + (shipping || 0),
+    total,
     pickup: pickup.label,
+    cvs,
+    invoice: invoice ? invoice.text : '',
     needsAddress: pickup.needsAddress,
     payment,
     name,
@@ -337,12 +378,285 @@ function ecpayNotifyStatus(p, row) {
   return { ok: true, status: `付款沒成功（${code} ${text_(p.RtnMsg)}）` };
 }
 
+/* ---------- 綠界電子發票、超商取貨：純計算 ---------- */
+
+// 超商取貨的收件人姓名，綠界規定：中文 2–5 字或英文 4–10 個字母，不能有數字、符號、空白
+const cvsNameOk = (n) => /^[㐀-鿿]{2,5}$/.test(n) || /^[A-Za-z]{4,10}$/.test(n);
+
+// 統一編號檢查（財政部 2023 年起的規則：加權總和能被 5 整除；第 7 碼是 7 時有兩種算法）
+function taxIdOk(id) {
+  if (!/^\d{8}$/.test(id)) return false;
+  const w = [1, 2, 1, 2, 1, 2, 4, 1];
+  let sum = 0;
+  for (let i = 0; i < 8; i++) {
+    const p = Number(id[i]) * w[i];
+    sum += Math.floor(p / 10) + (p % 10);
+  }
+  return sum % 5 === 0 || (id[6] === '7' && (sum + 1) % 5 === 0);
+}
+
+/**
+ * 客人選的發票 → { ok, text }。text 寫進訂單的「發票」欄（開立前是「待開｜…」），開發票時再讀回來。
+ * choice: { type: 'member'（綠界會員載具，用手機號碼）| 'mobile'（手機條碼）| 'company'（統編）, carrier, taxId, title }
+ */
+function invoiceChoice(choice) {
+  const c = choice || {};
+  const type = text_(c.type) || 'member';
+  if (type === 'member') return { ok: true, text: '待開｜會員載具' };
+  if (type === 'mobile') {
+    const code = text_(c.carrier).toUpperCase();
+    if (!/^\/[0-9A-Z+\-.]{7}$/.test(code)) return { ok: false, message: '手機條碼是 / 開頭加 7 個英數字，例如 /ABC1234。' };
+    return { ok: true, text: `待開｜手機條碼｜${code}` };
+  }
+  if (type === 'company') {
+    const taxId = text_(c.taxId);
+    const title = text_(c.title).replace(/[｜|]/g, ' ').slice(0, 60);
+    if (!taxIdOk(taxId)) return { ok: false, message: '統一編號不對，請再確認 8 碼數字。' };
+    if (!title) return { ok: false, message: '要打統編的話，請填公司抬頭。' };
+    return { ok: true, text: `待開｜統編｜${taxId}｜${title}` };
+  }
+  return { ok: false, message: '請選發票要怎麼開。' };
+}
+
+// 「品項」「加價購」欄的文字（orderRow_ 寫的，一行一項「名稱 ×數量 $金額」）→ 發票品項
+function invoiceItemsFromText(itemsText, addonsText, shipping) {
+  const items = [];
+  [itemsText, addonsText].forEach((t) => text_(t).split('\n').forEach((line) => {
+    const m = line.trim().match(/^(.+) ×(\d+) \$(\d+)$/);
+    if (!m) return;
+    const qty = Number(m[2]);
+    const amount = Number(m[3]);
+    items.push({ name: m[1], qty, amount });
+  }));
+  const fee = Number(shipping);
+  if (fee > 0) items.push({ name: '運費', qty: 1, amount: fee });
+  return items;
+}
+
+/**
+ * 開立 B2C 電子發票要送的 Data（還沒加密）。o: { merchantId, relateNumber, row: { name, phone, invoice, items, total } }
+ * 單價用「金額 ÷ 數量」：整除才用單價 × 數量，不整除就整筆數量記 1（發票規定單價 × 數量要等於金額）
+ */
+function buildInvoiceData(o) {
+  const r = o.row;
+  const parts = text_(r.invoice).split('｜');
+  const kind = parts[1];
+  const items = r.items.map((it, i) => {
+    const even = it.amount % it.qty === 0;
+    return {
+      ItemSeq: i + 1,
+      ItemName: ecpayText_(it.name, 100) || '茶葉',
+      ItemCount: even ? it.qty : 1,
+      ItemWord: it.name === '運費' ? '式' : even ? '份' : '批',
+      ItemPrice: even ? it.amount / it.qty : it.amount,
+      ItemTaxType: '1',
+      ItemAmount: it.amount,
+    };
+  });
+  const sum = items.reduce((s, it) => s + it.ItemAmount, 0);
+  if (sum !== Number(r.total)) return { error: `品項加起來 ${sum} 跟總金額 ${r.total} 對不上` };
+  const data = {
+    MerchantID: o.merchantId,
+    RelateNumber: o.relateNumber,
+    CustomerName: ecpayText_(r.name, 30),
+    CustomerPhone: text_(r.phone).replace(/\D/g, ''),
+    Print: '0',
+    Donation: '0',
+    TaxType: '1',
+    SalesAmount: Number(r.total),
+    InvType: '07',
+    vat: '1',
+    Items: items,
+  };
+  if (kind === '手機條碼') {
+    data.CarrierType = '3';
+    data.CarrierNum = parts[2];
+  } else if (kind === '統編') {
+    data.CustomerIdentifier = parts[2];
+    data.CustomerName = ecpayText_(parts[3], 60);
+    data.CarrierType = '1';
+  } else {
+    data.CarrierType = '1'; // 綠界會員載具：綠界用手機號碼通知客人，可以到綠界查
+  }
+  data.CarrierNum = data.CarrierNum || '';
+  return { data };
+}
+
+// 超商寄件單（Express/Create）要送的欄位，還沒算檢查碼。o: { merchantId, tradeNo, now, row, cvs, sender, returnUrl }
+function buildShipmentFields(o) {
+  const pad = (n) => String(n).padStart(2, '0');
+  const d = o.now;
+  const f = {
+    MerchantID: o.merchantId,
+    MerchantTradeNo: o.tradeNo,
+    MerchantTradeDate: `${d.y}/${pad(d.M)}/${pad(d.d)} ${pad(d.h)}:${pad(d.m)}:${pad(d.s)}`,
+    LogisticsType: 'CVS',
+    LogisticsSubType: o.cvs.sub,
+    GoodsAmount: String(o.row.total),
+    IsCollection: o.collect ? 'Y' : 'N',
+    GoodsName: '茶葉',
+    SenderName: o.sender.name,
+    SenderCellPhone: o.sender.phone,
+    ReceiverName: o.row.name,
+    ReceiverCellPhone: o.row.phone,
+    ServerReplyURL: o.returnUrl,
+    ReceiverStoreID: o.cvs.id,
+    TradeDesc: `究喝茶莊訂單 ${o.row.orderNo}`,
+  };
+  if (o.collect) f.CollectionAmount = String(o.row.total);
+  return f;
+}
+
+// 寄件單回應「1|MerchantID=…&…」→ 物件；失敗（0|錯誤訊息）→ null
+function parseShipmentReply(t) {
+  const s = text_(t);
+  if (s.indexOf('1|') !== 0) return null;
+  const out = {};
+  s.slice(2).split('&').forEach((kv) => {
+    const i = kv.indexOf('=');
+    if (i > 0) out[kv.slice(0, i)] = decodeURIComponent(kv.slice(i + 1).replace(/\+/g, ' '));
+  });
+  return out;
+}
+
+// 綠界的物流狀態通知 → 「物流」欄要寫什麼（只認常見的幾個，其他照綠界的訊息寫）
+function shipmentStatusText(p) {
+  const code = String(p.RtnCode);
+  const known = {
+    300: '寄件單已建立，等店家寄件', 2067: '客人已取貨', 3022: '客人已取貨', 2073: '已到取貨門市', 3018: '已到取貨門市',
+    2074: '客人 7 天沒取貨，會退回', 3020: '客人 7 天沒取貨，會退回', 2030: '已到物流中心', 3024: '已到物流中心',
+  }[code] || text_(p.RtnMsg) || `狀態 ${code}`;
+  const no = text_(p.CVSPaymentNo) + (p.CVSValidationNo ? ` ${text_(p.CVSValidationNo)}` : '');
+  return `${CVS_NAMES[p.LogisticsSubType] || '超商'}｜${known}｜寄件代碼 ${no}｜綠界物流 ${text_(p.AllPayLogisticsID)}`;
+}
+
+/* AES-128-CBC（PKCS7）。Apps Script 沒有內建 AES，電子發票的 Data 要用它加密，所以自己寫一份。bytes 都是 0–255 的陣列 */
+const AES_ = (() => {
+  const sbox = [];
+  const inv = [];
+  let p = 1;
+  let q = 1;
+  do {
+    p = p ^ ((p << 1) & 0xff) ^ (p & 0x80 ? 0x1b : 0);
+    q ^= q << 1; q ^= q << 2; q ^= q << 4; q &= 0xff; if (q & 0x80) q ^= 0x09;
+    const x = q ^ ((q << 1) | (q >> 7)) ^ ((q << 2) | (q >> 6)) ^ ((q << 3) | (q >> 5)) ^ ((q << 4) | (q >> 4));
+    sbox[p] = (x ^ 0x63) & 0xff;
+  } while (p !== 1);
+  sbox[0] = 0x63;
+  sbox.forEach((v, i) => { inv[v] = i; });
+  const xt = (a) => ((a << 1) ^ (a & 0x80 ? 0x1b : 0)) & 0xff;
+  const mul = (a, b) => { let r = 0; while (b) { if (b & 1) r ^= a; a = xt(a); b >>= 1; } return r; };
+  function expand(key) {
+    const w = key.slice();
+    let rcon = 1;
+    for (let i = 16; i < 176; i += 4) {
+      let t = w.slice(i - 4, i);
+      if (i % 16 === 0) { t = [sbox[t[1]] ^ rcon, sbox[t[2]], sbox[t[3]], sbox[t[0]]]; rcon = xt(rcon); }
+      for (let j = 0; j < 4; j++) w[i + j] = w[i - 16 + j] ^ t[j];
+    }
+    return w;
+  }
+  function encBlock(b, w) {
+    let s = b.map((v, i) => v ^ w[i]);
+    for (let r = 1; r <= 10; r++) {
+      s = s.map((v) => sbox[v]);
+      s = [0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11].map((i) => s[i]);
+      if (r < 10) {
+        const m = [];
+        for (let c = 0; c < 16; c += 4) {
+          const [a0, a1, a2, a3] = s.slice(c, c + 4);
+          m.push(xt(a0) ^ xt(a1) ^ a1 ^ a2 ^ a3, a0 ^ xt(a1) ^ xt(a2) ^ a2 ^ a3, a0 ^ a1 ^ xt(a2) ^ xt(a3) ^ a3, xt(a0) ^ a0 ^ a1 ^ a2 ^ xt(a3));
+        }
+        s = m;
+      }
+      s = s.map((v, i) => v ^ w[r * 16 + i]);
+    }
+    return s;
+  }
+  function decBlock(b, w) {
+    let s = b.map((v, i) => v ^ w[160 + i]);
+    for (let r = 9; r >= 0; r--) {
+      s = [0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3].map((i) => s[i]);
+      s = s.map((v) => inv[v]);
+      s = s.map((v, i) => v ^ w[r * 16 + i]);
+      if (r > 0) {
+        const m = [];
+        for (let c = 0; c < 16; c += 4) {
+          const [a0, a1, a2, a3] = s.slice(c, c + 4);
+          m.push(mul(a0, 14) ^ mul(a1, 11) ^ mul(a2, 13) ^ mul(a3, 9), mul(a0, 9) ^ mul(a1, 14) ^ mul(a2, 11) ^ mul(a3, 13),
+            mul(a0, 13) ^ mul(a1, 9) ^ mul(a2, 14) ^ mul(a3, 11), mul(a0, 11) ^ mul(a1, 13) ^ mul(a2, 9) ^ mul(a3, 14));
+        }
+        s = m;
+      }
+    }
+    return s;
+  }
+  return {
+    encrypt(data, key, iv) {
+      const w = expand(key);
+      const pad = 16 - (data.length % 16);
+      const d = data.concat(new Array(pad).fill(pad));
+      let prev = iv;
+      const out = [];
+      for (let i = 0; i < d.length; i += 16) {
+        prev = encBlock(d.slice(i, i + 16).map((v, j) => v ^ prev[j]), w);
+        out.push(...prev);
+      }
+      return out;
+    },
+    decrypt(data, key, iv) {
+      const w = expand(key);
+      let prev = iv;
+      const out = [];
+      for (let i = 0; i < data.length; i += 16) {
+        const blk = data.slice(i, i + 16);
+        out.push(...decBlock(blk, w).map((v, j) => v ^ prev[j]));
+        prev = blk;
+      }
+      const pad = out[out.length - 1];
+      if (!(pad >= 1 && pad <= 16)) throw new Error('解密失敗');
+      return out.slice(0, out.length - pad);
+    },
+  };
+})();
+const B64_ = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+function b64Encode_(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const n = (bytes[i] << 16) | ((bytes[i + 1] || 0) << 8) | (bytes[i + 2] || 0);
+    s += B64_[(n >> 18) & 63] + B64_[(n >> 12) & 63] + (i + 1 < bytes.length ? B64_[(n >> 6) & 63] : '=') + (i + 2 < bytes.length ? B64_[n & 63] : '=');
+  }
+  return s;
+}
+function b64Decode_(s) {
+  const clean = text_(s).replace(/[^A-Za-z0-9+/]/g, '');
+  const out = [];
+  for (let i = 0; i < clean.length; i += 4) {
+    const n = (B64_.indexOf(clean[i]) << 18) | (B64_.indexOf(clean[i + 1]) << 12) | ((B64_.indexOf(clean[i + 2]) & 63) << 6) | (B64_.indexOf(clean[i + 3]) & 63);
+    out.push((n >> 16) & 255);
+    if (clean[i + 2]) out.push((n >> 8) & 255);
+    if (clean[i + 3]) out.push(n & 255);
+  }
+  return out;
+}
+const ascii_ = (s) => Array.from(s, (c) => c.charCodeAt(0) & 255);
+// 綠界電子發票的加密：JSON → 網址編碼 → AES → base64；解密反過來
+function ecpayAesEncrypt(str, hashKey, hashIV) {
+  return b64Encode_(AES_.encrypt(ascii_(encodeURIComponent(str)), ascii_(hashKey), ascii_(hashIV)));
+}
+function ecpayAesDecrypt(b64, hashKey, hashIV) {
+  const bytes = AES_.decrypt(b64Decode_(b64), ascii_(hashKey), ascii_(hashIV));
+  return decodeURIComponent(String.fromCharCode.apply(null, bytes).replace(/\+/g, ' '));
+}
+
 /* ======================== 只能在 Apps Script 上跑 ======================== */
 
 function doGet(e) {
   try {
     const action = (e && e.parameter && e.parameter.action) || 'catalog';
     if (action === 'catalog') return json_(getCatalogCached_());
+    if (action === 'cvsmap') return cvsMapPage_(e.parameter);
+    if (action === 'cvsStore') return json_(cvsStoreLookup_(e.parameter.token));
     return json_({ ok: false, code: 'BAD_ACTION', message: '不認得的請求' });
   } catch (ex) {
     console.error(ex);
@@ -352,8 +666,11 @@ function doGet(e) {
 
 // 訂購頁用 text/plain 送 JSON（不會觸發瀏覽器的 CORS 預檢，Apps Script 不處理預檢）
 function doPost(e) {
-  // 綠界的付款結果／取號通知：一般表單（不是 JSON），一定有 CheckMacValue
-  if (e && e.parameter && e.parameter.CheckMacValue) return ContentService.createTextOutput(handleEcpayNotify_(e.parameter));
+  // 綠界送來的都是一般表單（不是 JSON）：付款結果／取號、物流狀態有 CheckMacValue；門市地圖選好門市的沒有，但有 CVSStoreID
+  const prm = (e && e.parameter) || {};
+  if (prm.CheckMacValue && prm.AllPayLogisticsID) return ContentService.createTextOutput(handleShipmentNotify_(prm));
+  if (prm.CheckMacValue) return ContentService.createTextOutput(handleEcpayNotify_(prm));
+  if (prm.CVSStoreID) return cvsMapReply_(prm);
   try {
     const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     if (body.action === 'order') return json_(placeOrder_(body));
@@ -383,12 +700,20 @@ function readTable_(sheetName) {
 }
 
 function getCatalog_() {
-  return buildCatalog({
+  const c = buildCatalog({
     products: readTable_(SHEETS.products),
     addons: readTable_(SHEETS.addons),
     pickups: readTable_(SHEETS.pickups),
     settings: readTable_(SHEETS.settings),
   });
+  // 綠界物流沒設定好 → 超商取貨先不顯示；綠界電子發票有設定 → 訂購頁問發票要怎麼開
+  if (!logisticsConfig_()) {
+    const before = c.pickups.length;
+    c.pickups = c.pickups.filter((k) => !k.cvs);
+    if (c.pickups.length < before) c.warnings.push('超商取貨還沒設定綠界物流（指令碼屬性），先不顯示');
+  }
+  c.invoice = !!invoiceConfig_();
+  return c;
 }
 
 function getCatalogCached_() {
@@ -407,7 +732,11 @@ function onEdit() {
 
 // 試算表上方多一個選單，手動清快取用
 function onOpen() {
-  SpreadsheetApp.getUi().createMenu('究喝茶莊').addItem('立刻更新訂購頁', 'refreshCatalog').addToUi();
+  SpreadsheetApp.getUi().createMenu('究喝茶莊')
+    .addItem('立刻更新訂購頁', 'refreshCatalog')
+    .addItem('幫選取的訂單開發票', 'menuIssueInvoice')
+    .addItem('幫選取的訂單建立超商寄件單', 'menuCreateShipment')
+    .addToUi();
 }
 function refreshCatalog() {
   CacheService.getScriptCache().remove(CATALOG_CACHE_KEY);
@@ -446,10 +775,12 @@ function placeOrder_(body) {
   }
 
   const requestId = text_(body.requestId).slice(0, 64);
+  const sheet = SpreadsheetApp.getActive().getSheetByName(SHEETS.orders);
+  let rowNum = 0;
+  let result;
   const lock = LockService.getScriptLock();
   lock.waitLock(10000); // 同時兩張訂單時，訂單編號才不會重複
   try {
-    const sheet = SpreadsheetApp.getActive().getSheetByName(SHEETS.orders);
     const recent = recentRows_(sheet, 300);
     if (requestId) {
       // 同一次送出被重送（網路重試）→ 回傳原本那張，不要記兩次
@@ -461,10 +792,18 @@ function placeOrder_(body) {
     const row = orderRow_(orderNo, new Date(), priced, who.name, who.userId, requestId);
     if (online) row[3] = '等待線上付款';
     sheet.appendRow(row);
-    return Object.assign({}, priced, { orderNo }, online ? { ecpay: ecpayForm_(orderNo, priced) } : {});
+    rowNum = sheet.getLastRow();
+    if (priced.invoice) sheet.getRange(rowNum, colOf_(sheet, '發票')).setValue(priced.invoice);
+    if (priced.cvs) sheet.getRange(rowNum, colOf_(sheet, '物流')).setValue(`待建立｜${priced.cvs.sub}｜${priced.cvs.id}`);
+    result = Object.assign({}, priced, { orderNo }, online ? { ecpay: ecpayForm_(orderNo, priced) } : {});
   } finally {
     lock.releaseLock();
   }
+  // 超商取貨付款：下單就建寄件單（線上付款的等付完款才建）。建不成不影響訂單，店家可以從選單再建
+  if (priced.cvs && priced.payment === CVS_COD) {
+    try { createShipment_(sheet, rowNum); } catch (ex) { console.error(ex); }
+  }
+  return result;
 }
 
 function recentRows_(sheet, n) {
@@ -523,10 +862,11 @@ function handleEcpayNotify_(p) {
       console.warn('綠界通知對不上訂單編號', p.MerchantTradeNo, orderNo);
       return '1|OK'; // 不是我們的單，回 OK 讓它別再重送
     }
+    const sheet = SpreadsheetApp.getActive().getSheetByName(SHEETS.orders);
+    let paidRow = 0;
     const lock = LockService.getScriptLock();
     lock.waitLock(10000);
     try {
-      const sheet = SpreadsheetApp.getActive().getSheetByName(SHEETS.orders);
       const last = sheet.getLastRow();
       const nos = last < 2 ? [] : sheet.getRange(2, 1, last - 1, 1).getValues().map((r) => String(r[0]));
       const idx = nos.lastIndexOf(orderNo);
@@ -541,7 +881,175 @@ function handleEcpayNotify_(p) {
         if (row) sheet.getRange(rowNum, 4).setValue(`要確認：${r.reason}（綠界 ${text_(p.TradeNo)}）`);
         return '1|OK';
       }
-      if (r.status) sheet.getRange(rowNum, 4).setValue(safeCell_(r.status));
+      if (r.status) {
+        sheet.getRange(rowNum, 4).setValue(safeCell_(r.status));
+        // 付款成功 → 開發票、建超商寄件單。測試環境的模擬付款也做，才測得到
+        if (/^已付款/.test(r.status) || (cfg.env === 'stage' && /^模擬付款/.test(r.status))) paidRow = rowNum;
+      }
+    } finally {
+      lock.releaseLock();
+    }
+    if (paidRow) afterPaid_(sheet, paidRow);
+    return '1|OK';
+  } catch (ex) {
+    console.error(ex);
+    return '0|error';
+  }
+}
+
+/* ---------- 綠界電子發票、超商取貨：要用到 Apps Script 的部分 ---------- */
+
+// 指令碼屬性裡的綠界電子發票設定。三個值沒填齊 → null（訂購頁不問發票、付款後也不開）
+function invoiceConfig_() {
+  const p = PropertiesService.getScriptProperties();
+  const merchantId = p.getProperty('ECPAY_INVOICE_MERCHANT_ID');
+  const hashKey = p.getProperty('ECPAY_INVOICE_HASH_KEY');
+  const hashIV = p.getProperty('ECPAY_INVOICE_HASH_IV');
+  if (!merchantId || !hashKey || !hashIV) return null;
+  return { merchantId, hashKey, hashIV, env: p.getProperty('ECPAY_ENV') === 'prod' ? 'prod' : 'stage' };
+}
+
+// 綠界物流設定，連寄件人姓名、手機都要有（超商寄件單一定要填）。沒填齊 → null（訂購頁不顯示超商取貨）
+function logisticsConfig_() {
+  const p = PropertiesService.getScriptProperties();
+  const merchantId = p.getProperty('ECPAY_LOGISTICS_MERCHANT_ID');
+  const hashKey = p.getProperty('ECPAY_LOGISTICS_HASH_KEY');
+  const hashIV = p.getProperty('ECPAY_LOGISTICS_HASH_IV');
+  const sender = { name: text_(p.getProperty('ECPAY_SENDER_NAME')), phone: text_(p.getProperty('ECPAY_SENDER_PHONE')) };
+  if (!merchantId || !hashKey || !hashIV || !cvsNameOk(sender.name) || !/^09\d{8}$/.test(sender.phone)) return null;
+  const returnUrl = p.getProperty('ECPAY_RETURN_URL') || ScriptApp.getService().getUrl();
+  return { merchantId, hashKey, hashIV, sender, returnUrl, env: p.getProperty('ECPAY_ENV') === 'prod' ? 'prod' : 'stage' };
+}
+
+function md5Hex_(s) {
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, s, Utilities.Charset.UTF_8)
+    .map((b) => ((b + 256) % 256).toString(16).padStart(2, '0')).join('');
+}
+function twNow_() {
+  const now = new Date();
+  const f = (fmt) => Number(Utilities.formatDate(now, TIME_ZONE, fmt));
+  return { y: f('yyyy'), M: f('MM'), d: f('dd'), h: f('HH'), m: f('mm'), s: f('ss') };
+}
+const rand4_ = () => Utilities.getUuid().replace(/-/g, '').slice(0, 4).toUpperCase();
+
+// 「訂單」分頁某個表頭在第幾欄；沒有這欄就加在最後面（之後別的功能加欄位，也不會寫錯欄）
+function colOf_(sheet, header) {
+  const lastCol = Math.max(sheet.getLastColumn(), 1);
+  const heads = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map((h) => text_(h).split('（')[0].trim());
+  const i = heads.indexOf(header);
+  if (i >= 0) return i + 1;
+  sheet.getRange(1, lastCol + 1).setValue(header);
+  return lastCol + 1;
+}
+
+function orderAt_(sheet, rowNum) {
+  const v = sheet.getRange(rowNum, 1, 1, 15).getValues()[0];
+  return {
+    orderNo: text_(v[0]), name: text_(v[4]), phone: text_(v[5]), payment: text_(v[8]),
+    itemsText: v[9], addonsText: v[10], shipping: v[13], total: Number(v[14]),
+    invoice: text_(sheet.getRange(rowNum, colOf_(sheet, '發票')).getValue()),
+    shipment: text_(sheet.getRange(rowNum, colOf_(sheet, '物流')).getValue()),
+  };
+}
+
+// 線上付款成功之後：開發票、建超商寄件單（兩個都會先看欄位，已經做過就不會重做）
+function afterPaid_(sheet, rowNum) {
+  try { issueInvoice_(sheet, rowNum); } catch (ex) { console.error(ex); }
+  try { createShipment_(sheet, rowNum); } catch (ex) { console.error(ex); }
+}
+
+// 開發票。「發票」欄是「待開｜…」或「開立失敗…｜…」才開，開好改成「已開立｜發票號碼｜…」。回傳一句給店家看的話
+function issueInvoice_(sheet, rowNum) {
+  const cfg = invoiceConfig_();
+  if (!cfg) return '還沒設定綠界電子發票（指令碼屬性）。';
+  const r = orderAt_(sheet, rowNum);
+  if (!/^(待開|開立失敗)/.test(r.invoice)) {
+    return r.invoice ? `這張訂單的發票是「${r.invoice}」，不用再開。` : '這張訂單沒有發票資料（下單時還沒開電子發票功能）。';
+  }
+  const choice = r.invoice.split('｜').slice(1).join('｜');
+  const col = colOf_(sheet, '發票');
+  const fail = (msg) => {
+    sheet.getRange(rowNum, col).setValue(safeCell_(`開立失敗（${text_(msg).slice(0, 60)}）｜${choice}`));
+    return `發票沒開成：${msg}`;
+  };
+  const built = buildInvoiceData({
+    merchantId: cfg.merchantId,
+    relateNumber: `JH${r.orderNo.replace(/\D/g, '')}${rand4_()}`,
+    row: { name: r.name, phone: r.phone, invoice: `待開｜${choice}`, total: r.total, items: invoiceItemsFromText(r.itemsText, r.addonsText, r.shipping) },
+  });
+  if (built.error) return fail(built.error);
+  const res = UrlFetchApp.fetch(ECPAY_HOSTS[cfg.env].invoice, {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify({
+      MerchantID: cfg.merchantId,
+      RqHeader: { Timestamp: Math.floor(Date.now() / 1000) },
+      Data: ecpayAesEncrypt(JSON.stringify(built.data), cfg.hashKey, cfg.hashIV),
+    }),
+    muteHttpExceptions: true,
+  });
+  let body;
+  try { body = JSON.parse(res.getContentText()); } catch (ex) { return fail(`綠界回應看不懂（HTTP ${res.getResponseCode()}）`); }
+  if (String(body.TransCode) !== '1') return fail(text_(body.TransMsg) || `TransCode ${body.TransCode}`);
+  const d = JSON.parse(ecpayAesDecrypt(body.Data, cfg.hashKey, cfg.hashIV));
+  if (String(d.RtnCode) !== '1') return fail(text_(d.RtnMsg) || `RtnCode ${d.RtnCode}`);
+  sheet.getRange(rowNum, col).setValue(safeCell_(`已開立｜${text_(d.InvoiceNo)}｜隨機碼 ${text_(d.RandomNumber)}｜${text_(d.InvoiceDate)}｜${choice.split('｜')[0]}`));
+  return `發票開好了：${text_(d.InvoiceNo)}`;
+}
+
+// 建超商寄件單。「物流」欄是「待建立｜代號｜門市代號」或「建立失敗…｜…」才建
+function createShipment_(sheet, rowNum) {
+  const cfg = logisticsConfig_();
+  if (!cfg) return '還沒設定綠界物流（指令碼屬性）。';
+  const r = orderAt_(sheet, rowNum);
+  const m = r.shipment.match(/^(待建立|建立失敗[^｜]*)｜(UNIMARTC2C|FAMIC2C|HILIFEC2C)｜([0-9A-Za-z]+)$/);
+  if (!m) return r.shipment ? `這張訂單的物流是「${r.shipment}」，不用再建。` : '這張訂單不是超商取貨。';
+  const cvs = { sub: m[2], id: m[3] };
+  const col = colOf_(sheet, '物流');
+  const fail = (msg) => {
+    sheet.getRange(rowNum, col).setValue(safeCell_(`建立失敗（${text_(msg).slice(0, 60)}）｜${cvs.sub}｜${cvs.id}`));
+    return `寄件單沒建成：${msg}`;
+  };
+  const fields = buildShipmentFields({
+    merchantId: cfg.merchantId,
+    tradeNo: `JL${r.orderNo.replace(/\D/g, '')}${rand4_()}`,
+    now: twNow_(),
+    row: r,
+    cvs,
+    collect: r.payment === CVS_COD,
+    sender: cfg.sender,
+    returnUrl: cfg.returnUrl,
+  });
+  fields.CheckMacValue = ecpayCheckMac(fields, cfg.hashKey, cfg.hashIV, md5Hex_);
+  const res = UrlFetchApp.fetch(ECPAY_HOSTS[cfg.env].create, { method: 'post', payload: fields, muteHttpExceptions: true });
+  const text = res.getContentText();
+  const reply = parseShipmentReply(text);
+  if (!reply) return fail(text_(text).replace(/^0\|/, '') || `HTTP ${res.getResponseCode()}`);
+  sheet.getRange(rowNum, col).setValue(safeCell_(shipmentStatusText(Object.assign({ RtnCode: 300 }, reply, { LogisticsSubType: cvs.sub }))));
+  return `寄件單建好了，寄件代碼 ${text_(reply.CVSPaymentNo)} ${text_(reply.CVSValidationNo)}`.trim();
+}
+
+// 綠界的物流狀態通知：找「物流」欄有這個綠界物流編號的那一列，改成新狀態
+function handleShipmentNotify_(p) {
+  try {
+    const cfg = logisticsConfig_();
+    if (!cfg) return '0|not configured';
+    if (ecpayCheckMac(p, cfg.hashKey, cfg.hashIV, md5Hex_) !== text_(p.CheckMacValue).toUpperCase()) return '0|CheckMacValue Error';
+    const lock = LockService.getScriptLock();
+    lock.waitLock(10000);
+    try {
+      const sheet = SpreadsheetApp.getActive().getSheetByName(SHEETS.orders);
+      const col = colOf_(sheet, '物流');
+      const last = sheet.getLastRow();
+      if (last < 2) return '1|OK';
+      const vals = sheet.getRange(2, col, last - 1, 1).getValues();
+      const key = `綠界物流 ${text_(p.AllPayLogisticsID)}`;
+      for (let i = vals.length - 1; i >= 0; i--) {
+        if (text_(vals[i][0]).endsWith(key)) {
+          sheet.getRange(i + 2, col).setValue(safeCell_(shipmentStatusText(p)));
+          break;
+        }
+      }
       return '1|OK';
     } finally {
       lock.releaseLock();
@@ -550,4 +1058,72 @@ function handleEcpayNotify_(p) {
     console.error(ex);
     return '0|error';
   }
+}
+
+// 試算表選單：對「訂單」分頁目前點選的那一列做事
+function menuOnSelectedOrder_(fn) {
+  const ui = SpreadsheetApp.getUi();
+  const sheet = SpreadsheetApp.getActiveSheet();
+  const rowNum = sheet.getActiveRange() ? sheet.getActiveRange().getRow() : 0;
+  if (sheet.getName() !== SHEETS.orders || rowNum < 2) {
+    ui.alert('請先到「訂單」分頁，點一下要處理的那張訂單（那一列的任一格都可以）。');
+    return;
+  }
+  ui.alert(fn(sheet, rowNum));
+}
+function menuIssueInvoice() { menuOnSelectedOrder_(issueInvoice_); }
+function menuCreateShipment() { menuOnSelectedOrder_(createShipment_); }
+
+/* 超商門市地圖。綠界的地圖要用 POST 打開，LINE 裡沒辦法直接 POST 出去，所以：
+ * 訂購頁開新視窗到這支程式（GET ?action=cvsmap）→ 這頁一個按鈕把客人送去綠界地圖 →
+ * 客人選好門市，綠界把門市資料送回 doPost（cvsMapReply_），先放在快取 →
+ * 訂購頁每幾秒問一次（?action=cvsStore）把門市拿回去。 */
+const cvsToken_ = (t) => (/^[A-Za-z0-9]{12,19}$/.test(text_(t)) ? text_(t) : '');
+const htmlEsc_ = (s) => text_(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function simplePage_(title, bodyHtml) {
+  return HtmlService.createHtmlOutput(
+    `<div style="font:17px/1.6 sans-serif;padding:24px;max-width:480px;margin:auto;color:#1f3b2c"><h2 style="font-size:20px">${htmlEsc_(title)}</h2>${bodyHtml}</div>`
+  ).setTitle(title).addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+function cvsMapPage_(prm) {
+  const cfg = logisticsConfig_();
+  const token = cvsToken_(prm.token);
+  const sub = text_(prm.sub);
+  if (!cfg || !token || !CVS_NAMES[sub]) return simplePage_('沒辦法打開門市地圖', '<p>請關掉這個視窗，回到訂購頁再試一次。</p>');
+  const fields = {
+    MerchantID: cfg.merchantId,
+    MerchantTradeNo: `M${token}`,
+    LogisticsType: 'CVS',
+    LogisticsSubType: sub,
+    IsCollection: prm.cod === 'Y' ? 'Y' : 'N',
+    ServerReplyURL: cfg.returnUrl,
+    ExtraData: token,
+    Device: '1',
+  };
+  const inputs = Object.keys(fields).map((k) => `<input type="hidden" name="${k}" value="${htmlEsc_(fields[k])}">`).join('');
+  return simplePage_(`選擇${CVS_NAMES[sub]}取貨門市`,
+    `<form method="post" action="${ECPAY_HOSTS[cfg.env].map}" target="_top">${inputs}` +
+    '<button style="font-size:18px;padding:12px 22px;border-radius:10px;border:0;background:#2f5d46;color:#fff">打開門市地圖</button></form>' +
+    '<p style="color:#666;font-size:15px">選好門市後，關掉這個視窗回到訂購頁，門市會自動帶入。</p>' +
+    (cfg.env === 'stage' ? '<p style="color:#a05a00;font-size:14px">目前是綠界測試環境，地圖上的門市是測試用的。</p>' : ''));
+}
+
+function cvsMapReply_(prm) {
+  const token = cvsToken_(prm.ExtraData);
+  const store = { sub: text_(prm.LogisticsSubType), id: text_(prm.CVSStoreID), name: text_(prm.CVSStoreName).slice(0, 30), address: text_(prm.CVSAddress).slice(0, 80) };
+  if (!token || !CVS_NAMES[store.sub] || !/^[0-9A-Za-z]{3,9}$/.test(store.id)) {
+    return simplePage_('沒有拿到門市', '<p>請關掉這個視窗，回到訂購頁再選一次。</p>');
+  }
+  CacheService.getScriptCache().put(`cvs-${token}`, JSON.stringify(store), 1800);
+  return simplePage_('門市選好了',
+    `<p><b>${htmlEsc_(CVS_NAMES[store.sub])} ${htmlEsc_(store.name)}門市</b><br>${htmlEsc_(store.address)}</p>` +
+    '<p>請關掉這個視窗，回到訂購頁，門市會自動帶入。</p>');
+}
+
+function cvsStoreLookup_(t) {
+  const token = cvsToken_(t);
+  const hit = token ? CacheService.getScriptCache().get(`cvs-${token}`) : null;
+  return hit ? { ok: true, store: JSON.parse(hit) } : { ok: false };
 }
