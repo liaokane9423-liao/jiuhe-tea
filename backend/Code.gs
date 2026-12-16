@@ -337,6 +337,109 @@ function ecpayNotifyStatus(p, row) {
   return { ok: true, status: `付款沒成功（${code} ${text_(p.RtnMsg)}）` };
 }
 
+/* ---------- 庫存、出貨通知、每日摘要：純計算（2026-12-16 加） ---------- */
+
+const SHIPPED_STATUS = '已出貨'; // 「訂單」分頁處理狀態選這個，就通知客人
+const LOW_STOCK = 3; // 每日摘要裡，庫存剩這麼少就提醒
+
+// 商品分頁的一列 → 系統代號（跟 buildCatalog 同一個算法，扣庫存才找得到同一款）
+function productId_(r) {
+  return text_(r['系統代號']) || autoId_('p', [text_(r['代號']), text_(r['品名']), text_(r['規格'])]);
+}
+const money_ = (n) => `$${String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')}`;
+
+/**
+ * 下單時扣庫存。rows：商品分頁每一列（表頭→值），lines：priceOrder 算好的品項。
+ * 庫存空白（或不是數字）= 不限量，不扣。
+ * 回傳 { ok: true, updates: [{ index（rows 的第幾個）, stock（扣完剩多少）}] }。
+ * 庫存不夠就 ok: false，一款都不扣、整張訂單不收（code/message 跟 priceOrder 一樣，網站看得懂）。
+ */
+function reserveStock(rows, lines) {
+  const need = {};
+  const label = {};
+  lines.forEach((l) => { need[l.id] = (need[l.id] || 0) + l.qty; label[l.id] = l.name; });
+  const updates = [];
+  for (const id of Object.keys(need)) {
+    const index = rows.findIndex((r) => text_(r['品名']) && productId_(r) === id);
+    if (index < 0) continue; // 這一列剛被刪掉：價格已經照茶單算過了，不擋
+    const stock = num_(rows[index]['庫存']);
+    if (stock === null || Number.isNaN(stock)) continue;
+    if (stock <= 0) return { ok: false, code: 'SOLD_OUT', id, message: `「${label[id]}」剛售完，已經從訂單拿掉，請確認後再送出。` };
+    if (stock < need[id]) return { ok: false, code: 'INVALID', message: `「${label[id]}」只剩 ${stock} 份，請把數量改少一點再送出。` };
+    updates.push({ index, stock: stock - need[id] });
+  }
+  return { ok: true, updates };
+}
+
+// 品項欄是「A 福壽梨山茶 4兩 ×2 $1500」一行一款；給客人看的通知把金額拿掉
+const itemsWithoutPrice_ = (s) => text_(s).split('\n').map((l) => l.replace(/\s*\$[\d,]+\s*$/, '').trim()).filter(Boolean);
+
+/**
+ * 訂單分頁的一列（表頭→值）要怎麼處理出貨通知：
+ *   'send'   處理狀態是已出貨、填了物流單號、還沒通知 → 傳 LINE 給客人
+ *   'wait'   已出貨但還沒填物流單號 → 先不傳，在「出貨通知」欄提醒
+ *   'nouser' 沒有客人的 LINE 使用者 ID（例如店家自己補登的單）→ 沒辦法傳
+ *   null     不用管（不是已出貨，或已經通知過、通知失敗、店家填了「不通知」）
+ * 「出貨通知」欄清空，就會再試一次。
+ */
+function shipmentAction(r) {
+  if (text_(r['處理狀態']) !== SHIPPED_STATUS) return null;
+  const done = text_(r['出貨通知']);
+  if (done && !/^等/.test(done)) return null;
+  if (!text_(r['物流單號'])) return 'wait';
+  if (!/^U[0-9a-f]{32}$/.test(text_(r['LINE 使用者 ID']))) return 'nouser';
+  return 'send';
+}
+
+function shipNoticeText(r) {
+  const items = itemsWithoutPrice_(r['品項']).concat(itemsWithoutPrice_(r['加價購']));
+  return [
+    `${text_(r['姓名'])} 您好，您在究喝茶莊訂的茶已經寄出了！`,
+    '',
+    `訂單編號：${text_(r['訂單編號'])}`,
+    `物流單號：${text_(r['物流單號'])}`,
+    items.length ? `品項：\n${items.join('\n')}` : '',
+    '',
+    '收到前有任何問題，直接在這裡留言給我們就可以。謝謝您！',
+  ].join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * 每天傳給店家的訂單摘要。
+ * orders：訂單分頁每一列（表頭→值），today：'261216'（訂單編號的日期部分），title：'12/16（三）'
+ * products：商品分頁每一列，用來提醒快賣完的茶
+ */
+function dailySummaryText(orders, today, title, products) {
+  const todays = orders.filter((r) => text_(r['訂單編號']).indexOf(`${today}-`) === 0);
+  const live = todays.filter((r) => text_(r['處理狀態']) !== '已取消');
+  const paid = live.filter((r) => /^已付款/.test(text_(r['付款狀態'])));
+  const sum = (rs) => rs.reduce((s, r) => s + (Number(r['總金額']) || 0), 0);
+  const out = [`究喝茶莊 ${title} 訂單摘要`, ''];
+  if (!todays.length) {
+    out.push('今天沒有新訂單。');
+  } else {
+    out.push(`今天 ${live.length} 筆，共 ${money_(sum(live))}`);
+    out.push(`・已付款 ${paid.length} 筆 ${money_(sum(paid))}`);
+    out.push(`・還沒付款 ${live.length - paid.length} 筆 ${money_(sum(live) - sum(paid))}`);
+    const cancelled = todays.length - live.length;
+    if (cancelled) out.push(`・取消 ${cancelled} 筆`);
+    out.push('');
+    const MAX = 15;
+    todays.slice(0, MAX).forEach((r) => {
+      const pay = /^已付款/.test(text_(r['付款狀態'])) ? '已付款' : text_(r['付款狀態']).split('｜')[0] || '未付款';
+      out.push(`${text_(r['訂單編號'])} ${text_(r['姓名'])} ${money_(r['總金額'])} ${text_(r['取貨方式'])}｜${text_(r['處理狀態'])}｜${pay}`);
+    });
+    if (todays.length > MAX) out.push(`…還有 ${todays.length - MAX} 筆，請看試算表`);
+  }
+  const open = orders.filter((r) => /^(新訂單|已確認)$/.test(text_(r['處理狀態'])) && text_(r['訂單編號']));
+  out.push('', `還沒出貨或完成的訂單（含之前的）：${open.length} 筆`);
+  const low = (products || []).filter((r) => text_(r['品名']) && truthy_(r['上架']) && !truthy_(r['售完']))
+    .map((r) => ({ name: text_(r['代號']) ? `${text_(r['代號'])} ${text_(r['品名'])}` : text_(r['品名']), stock: num_(r['庫存']) }))
+    .filter((p) => p.stock !== null && !Number.isNaN(p.stock) && p.stock <= LOW_STOCK);
+  if (low.length) out.push(`庫存快沒了：${low.map((p) => `${p.name} ${p.stock <= 0 ? '賣完了' : `剩 ${p.stock}`}`).join('、')}`);
+  return out.join('\n');
+}
+
 /* ======================== 只能在 Apps Script 上跑 ======================== */
 
 function doGet(e) {
@@ -407,7 +510,11 @@ function onEdit() {
 
 // 試算表上方多一個選單，手動清快取用
 function onOpen() {
-  SpreadsheetApp.getUi().createMenu('究喝茶莊').addItem('立刻更新訂購頁', 'refreshCatalog').addToUi();
+  SpreadsheetApp.getUi().createMenu('究喝茶莊')
+    .addItem('立刻更新訂購頁', 'refreshCatalog')
+    .addItem('開啟自動通知（出貨、每日摘要）', 'setupAutomation')
+    .addItem('現在傳一次今天的訂單摘要', 'sendSummaryNow')
+    .addToUi();
 }
 function refreshCatalog() {
   CacheService.getScriptCache().remove(CATALOG_CACHE_KEY);
@@ -456,11 +563,15 @@ function placeOrder_(body) {
       const dup = recent.find((r) => r[18] === requestId);
       if (dup) return Object.assign({}, priced, { orderNo: dup[0], duplicate: true }, online ? { ecpay: ecpayForm_(dup[0], priced) } : {});
     }
+    // 扣庫存：在鎖裡讀最新的庫存，兩個人同時買最後一包，只有一個人買得到
+    const stock = planStock_(priced.lines);
+    if (!stock.ok) return stock;
     const today = Utilities.formatDate(new Date(), TIME_ZONE, 'yyMMdd');
     const orderNo = nextOrderNo(today, recent.map((r) => r[0]));
     const row = orderRow_(orderNo, new Date(), priced, who.name, who.userId, requestId);
     if (online) row[3] = '等待線上付款';
     sheet.appendRow(row);
+    applyStock_(stock);
     return Object.assign({}, priced, { orderNo }, online ? { ecpay: ecpayForm_(orderNo, priced) } : {});
   } finally {
     lock.releaseLock();
@@ -550,4 +661,144 @@ function handleEcpayNotify_(p) {
     console.error(ex);
     return '0|error';
   }
+}
+
+/* ---------- 庫存、出貨通知、每日摘要：要用到 Apps Script 的部分 ---------- */
+
+// 讀一個分頁，同時記下每個表頭在第幾欄（1 起算），寫回去時用
+function readSheet_(sheetName) {
+  const sheet = SpreadsheetApp.getActive().getSheetByName(sheetName);
+  if (!sheet) return null;
+  const values = sheet.getDataRange().getValues();
+  const headers = (values[0] || []).map((h) => text_(h).split('（')[0].split('(')[0].trim());
+  const col = {};
+  headers.forEach((h, i) => { if (h && !col[h]) col[h] = i + 1; });
+  const rows = values.slice(1).map((row) => {
+    const obj = {};
+    headers.forEach((h, i) => { if (h) obj[h] = row[i]; });
+    return obj;
+  });
+  return { sheet, headers, col, rows };
+}
+
+// 下單前算好要扣哪些（placeOrder_ 在鎖裡呼叫）。沒有「庫存」欄就什麼都不扣
+function planStock_(lines) {
+  const t = readSheet_(SHEETS.products);
+  if (!t || !t.col['庫存']) return { ok: true, updates: [] };
+  const r = reserveStock(t.rows, lines);
+  return r.ok ? Object.assign(r, { sheet: t.sheet, column: t.col['庫存'] }) : r;
+}
+
+function applyStock_(plan) {
+  if (!plan.updates.length) return;
+  plan.updates.forEach((u) => plan.sheet.getRange(u.index + 2, plan.column).setValue(u.stock));
+  CacheService.getScriptCache().remove(CATALOG_CACHE_KEY); // 扣到 0 的茶，訂購頁下次打開就顯示售完
+}
+
+// 用官方帳號（Messaging API）傳一則文字。token 放在指令碼屬性 LINE_CHANNEL_ACCESS_TOKEN
+function linePush_(to, text) {
+  const token = PropertiesService.getScriptProperties().getProperty('LINE_CHANNEL_ACCESS_TOKEN');
+  if (!token) return { ok: false, error: '還沒設定 LINE_CHANNEL_ACCESS_TOKEN' };
+  const res = UrlFetchApp.fetch('https://api.line.me/v2/bot/message/push', {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { Authorization: `Bearer ${token}`, 'X-Line-Retry-Key': Utilities.getUuid() },
+    payload: JSON.stringify({ to, messages: [{ type: 'text', text: text.slice(0, 5000) }] }),
+    muteHttpExceptions: true,
+  });
+  const code = res.getResponseCode();
+  if (code === 200) return { ok: true };
+  console.warn('LINE 推播失敗', code, res.getContentText());
+  return { ok: false, error: `LINE 回 ${code}` };
+}
+
+/**
+ * 每 5 分鐘跑一次（setupAutomation 設的）：處理狀態改成「已出貨」、填了物流單號的訂單，傳 LINE 通知客人。
+ * 指令碼屬性 SHIP_NOTICE_TEST_TO 有填（店家自己的 LINE 使用者 ID）時是測試模式：通知全部傳給店家，不會傳給客人。
+ */
+function checkShipments() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) return; // 上一次還沒跑完
+  try {
+    const props = PropertiesService.getScriptProperties();
+    if (!props.getProperty('LINE_CHANNEL_ACCESS_TOKEN')) return;
+    const testTo = text_(props.getProperty('SHIP_NOTICE_TEST_TO'));
+    const t = readSheet_(SHEETS.orders);
+    if (!t || !t.col['出貨通知'] || !t.col['物流單號']) return;
+    const stamp = () => Utilities.formatDate(new Date(), TIME_ZONE, 'MM/dd HH:mm');
+    t.rows.forEach((r, i) => {
+      const action = shipmentAction(r);
+      if (!action) return;
+      const cell = t.sheet.getRange(i + 2, t.col['出貨通知']);
+      if (action === 'wait') {
+        if (!text_(r['出貨通知'])) cell.setValue('等填物流單號，填了就會自動通知客人');
+        return;
+      }
+      if (action === 'nouser') { cell.setValue('沒有客人的 LINE 使用者 ID，沒辦法自動通知'); return; }
+      const res = linePush_(testTo || text_(r['LINE 使用者 ID']), shipNoticeText(r));
+      cell.setValue(res.ok ? `已通知 ${stamp()}${testTo ? '（測試：只傳給店家）' : ''}` : `通知失敗：${res.error}（清空這格會再試一次）`);
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// 每天傍晚跑一次（setupAutomation 設的時間）：今天的訂單摘要傳給指令碼屬性 SUMMARY_TO 裡的人（LINE 使用者 ID，多個用逗號分開）
+function sendDailySummary() {
+  const to = text_(PropertiesService.getScriptProperties().getProperty('SUMMARY_TO')).split(/[,，\s]+/).filter(Boolean);
+  if (!to.length) return { ok: false, error: '還沒設定 SUMMARY_TO' };
+  const now = new Date();
+  const week = '日一二三四五六'[Number(Utilities.formatDate(now, TIME_ZONE, 'u')) % 7];
+  const title = `${Utilities.formatDate(now, TIME_ZONE, 'M/d')}（${week}）`;
+  const orders = readSheet_(SHEETS.orders);
+  const products = readSheet_(SHEETS.products);
+  const text = dailySummaryText(orders ? orders.rows : [], Utilities.formatDate(now, TIME_ZONE, 'yyMMdd'), title, products ? products.rows : []);
+  const results = to.map((id) => linePush_(id, text));
+  const bad = results.filter((r) => !r.ok);
+  return bad.length ? { ok: false, error: bad[0].error } : { ok: true };
+}
+
+// 試算表選單「現在傳一次今天的摘要」：測試用
+function sendSummaryNow() {
+  const r = sendDailySummary();
+  SpreadsheetApp.getUi().alert(r.ok ? '已經傳出去了，請看 LINE。' : `沒有傳出去：${r.error}`);
+}
+
+/**
+ * 第一次開自動通知時跑一次（試算表選單「究喝茶莊 → 開啟自動通知」）：
+ *   - 「訂單」分頁最右邊加「物流單號」「出貨通知（系統用）」兩欄（已經有就不加）
+ *   - 處理狀態的下拉選單加「已出貨」
+ *   - 設定兩個定時觸發：每 5 分鐘檢查出貨、每天 SUMMARY_HOUR 點（沒填就 18 點）傳摘要
+ * 再跑一次也沒關係，舊的觸發會先刪掉再設，不會重複。
+ */
+function setupAutomation() {
+  const t = readSheet_(SHEETS.orders);
+  if (!t) throw new Error('找不到「訂單」分頁');
+  const sheet = t.sheet;
+  let last = sheet.getLastColumn();
+  [['物流單號', '物流單號'], ['出貨通知', '出貨通知（系統用）']].forEach(([key, title]) => {
+    if (t.col[key]) return;
+    last += 1;
+    if (last > sheet.getMaxColumns()) sheet.insertColumnAfter(sheet.getMaxColumns());
+    sheet.getRange(1, last).setValue(title);
+  });
+  const statusCol = t.col['處理狀態'];
+  const rule = statusCol && sheet.getRange(2, statusCol).getDataValidation();
+  if (rule) {
+    const list = rule.getCriteriaValues()[0].slice();
+    if (list.indexOf(SHIPPED_STATUS) < 0) {
+      const at = list.indexOf('已完成');
+      list.splice(at < 0 ? list.length : at, 0, SHIPPED_STATUS);
+      sheet.getRange(2, statusCol, sheet.getMaxRows() - 1, 1).setDataValidation(rule.copy().requireValueInList(list, true).build());
+    }
+  }
+  ScriptApp.getProjectTriggers()
+    .filter((tr) => ['checkShipments', 'sendDailySummary'].indexOf(tr.getHandlerFunction()) >= 0)
+    .forEach((tr) => ScriptApp.deleteTrigger(tr));
+  ScriptApp.newTrigger('checkShipments').timeBased().everyMinutes(5).create();
+  const hour = Number(PropertiesService.getScriptProperties().getProperty('SUMMARY_HOUR')) || 18;
+  ScriptApp.newTrigger('sendDailySummary').timeBased().everyDays(1).atHour(hour).inTimezone(TIME_ZONE).create();
+  try {
+    SpreadsheetApp.getUi().alert(`設定好了：每 5 分鐘檢查一次「已出貨」的訂單，每天 ${hour} 點左右傳訂單摘要。`);
+  } catch (ex) { /* 從編輯器跑的時候沒有試算表畫面 */ }
 }

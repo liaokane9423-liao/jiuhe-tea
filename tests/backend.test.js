@@ -235,4 +235,94 @@ test('綠界通知：付款成功、模擬付款、ATM 取號、金額不符、�
   assert.ok(/^付款沒成功/.test(ecpayNotifyStatus(Object.assign({}, ok, { RtnCode: '10100058', RtnMsg: '付款失敗' }), { total: 750, status: '等待線上付款' }).status));
 });
 
+/* ---------- 庫存、出貨通知、每日摘要 ---------- */
+const reserveStock = run('reserveStock');
+const shipmentAction = run('shipmentAction');
+const shipNoticeText = run('shipNoticeText');
+const dailySummaryText = run('dailySummaryText');
+const plain = (x) => JSON.parse(JSON.stringify(x));
+
+test('下單扣庫存：空白不扣、有數字就扣、同一款兩行加起來扣', () => {
+  const rows = tables().products;
+  rows.find((r) => r['系統代號'] === 'a-fushou-lishan')['庫存'] = 5;
+  rows.find((r) => r['系統代號'] === 'bag-jasmine')['庫存'] = '';
+  const lines = [{ id: 'a-fushou-lishan', name: 'A 福壽梨山茶', qty: 2 }, { id: 'bag-jasmine', name: '香片茶包', qty: 9 }, { id: 'a-fushou-lishan', name: 'A 福壽梨山茶', qty: 1 }];
+  const r = reserveStock(rows, lines);
+  assert.strictEqual(r.ok, true);
+  const idx = rows.findIndex((x) => x['系統代號'] === 'a-fushou-lishan');
+  assert.deepStrictEqual(plain(r.updates), [{ index: idx, stock: 2 }]);
+});
+
+test('庫存不夠：整張不收、一款都不扣；剛好賣完扣到 0', () => {
+  const rows = tables().products;
+  const a = rows.find((r) => r['系統代號'] === 'a-fushou-lishan');
+  a['庫存'] = 2;
+  const one = (qty) => reserveStock(rows, [{ id: 'a-fushou-lishan', name: 'A 福壽梨山茶', qty }]);
+  const r = one(3);
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.code, 'INVALID', '網站會擋下來讓客人改數量');
+  assert.ok(/只剩 2 份/.test(r.message));
+  assert.strictEqual(one(2).updates[0].stock, 0);
+  a['庫存'] = 0;
+  assert.strictEqual(one(1).code, 'SOLD_OUT');
+  assert.strictEqual(one(1).id, 'a-fushou-lishan', '網站靠 id 把它從購物車拿掉');
+  a['庫存'] = '不知道';
+  assert.strictEqual(one(99).ok, true, '亂填的庫存當作不限量，不擋客人');
+});
+
+test('沒填系統代號的列也扣得到（跟茶單同一個代號）', () => {
+  const rows = [{ 上架: true, 品名: '新茶', 規格: '4兩', 價格: 900, 系統代號: '', 庫存: 4 }];
+  const id = buildCatalog({ products: rows }).products[0].id;
+  assert.strictEqual(reserveStock(rows, [{ id, name: '新茶', qty: 1 }]).updates[0].stock, 3);
+});
+
+const orderRowObj = (patch) => Object.assign({
+  訂單編號: '261216-003', 處理狀態: '已出貨', 付款狀態: '已付款｜信用卡｜…', 姓名: '王小明', 取貨方式: '宅配到府',
+  品項: 'A 福壽梨山茶 4兩 ×2 $1,500\n香片茶包 30包 ×1 $400', 加價購: '高級茶葉禮盒（紅） ×1 $200', 總金額: 2100,
+  'LINE 使用者 ID': 'U49af68052d136153a4fcc86813fc7bf3', 物流單號: '黑貓 9012-3456-7890', 出貨通知: '',
+}, patch);
+
+test('出貨通知：已出貨＋有物流單號才傳，傳過、失敗、不通知就不再傳', () => {
+  assert.strictEqual(shipmentAction(orderRowObj({})), 'send');
+  assert.strictEqual(shipmentAction(orderRowObj({ 處理狀態: '已確認' })), null);
+  assert.strictEqual(shipmentAction(orderRowObj({ 物流單號: '' })), 'wait');
+  assert.strictEqual(shipmentAction(orderRowObj({ 出貨通知: '等填物流單號，填了就會自動通知客人' })), 'send', '補填單號後就傳');
+  assert.strictEqual(shipmentAction(orderRowObj({ 出貨通知: '已通知 12/16 10:05' })), null);
+  assert.strictEqual(shipmentAction(orderRowObj({ 出貨通知: '通知失敗：LINE 回 400（清空這格會再試一次）' })), null);
+  assert.strictEqual(shipmentAction(orderRowObj({ 出貨通知: '不通知' })), null);
+  assert.strictEqual(shipmentAction(orderRowObj({ 'LINE 使用者 ID': '' })), 'nouser');
+});
+
+test('出貨通知的內容：有單號、品項不含金額', () => {
+  const t = shipNoticeText(orderRowObj({}));
+  assert.ok(t.indexOf('王小明 您好') === 0);
+  assert.ok(t.indexOf('物流單號：黑貓 9012-3456-7890') > 0);
+  assert.ok(t.indexOf('A 福壽梨山茶 4兩 ×2\n香片茶包 30包 ×1\n高級茶葉禮盒（紅） ×1') > 0);
+  assert.ok(!/\$/.test(t), '客人的通知不放金額');
+  assert.ok(!/\n\n\n/.test(shipNoticeText(orderRowObj({ 品項: '', 加價購: '' }))));
+});
+
+test('每日摘要：只算今天、取消的不算、分已付款和未付款、提醒快賣完的茶', () => {
+  const orders = [
+    orderRowObj({ 訂單編號: '261215-001', 處理狀態: '已確認', 總金額: 999 }),
+    orderRowObj({ 訂單編號: '261216-001', 處理狀態: '新訂單', 付款狀態: '未付款', 總金額: 500 }),
+    orderRowObj({ 訂單編號: '261216-002', 處理狀態: '已出貨', 總金額: 1850 }),
+    orderRowObj({ 訂單編號: '261216-003', 處理狀態: '已取消', 付款狀態: '未付款', 總金額: 300 }),
+  ];
+  const products = tables().products;
+  products.find((r) => r['系統代號'] === 'a-fushou-lishan')['庫存'] = 2;
+  products.find((r) => r['系統代號'] === 'd-dayuling')['庫存'] = 10;
+  const t = dailySummaryText(orders, '261216', '12/16（三）', products);
+  assert.ok(t.indexOf('究喝茶莊 12/16（三） 訂單摘要') === 0);
+  assert.ok(t.indexOf('今天 2 筆，共 $2,350') > 0, t);
+  assert.ok(t.indexOf('・已付款 1 筆 $1,850') > 0);
+  assert.ok(t.indexOf('・還沒付款 1 筆 $500') > 0);
+  assert.ok(t.indexOf('・取消 1 筆') > 0);
+  assert.ok(t.indexOf('261215-001') < 0, '昨天的不列');
+  assert.ok(t.indexOf('（含之前的）：2 筆') > 0, '昨天已確認＋今天新訂單');
+  assert.ok(t.indexOf('庫存快沒了：A 福壽梨山茶 剩 2') > 0);
+  assert.ok(t.indexOf('大禹嶺 剩') < 0);
+  assert.ok(dailySummaryText([], '261216', '12/16（三）', []).indexOf('今天沒有新訂單') > 0);
+});
+
 console.log(`\n${passed} 項都通過`);
