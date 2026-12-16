@@ -7,6 +7,9 @@
  *     後台沒設定（config.js 的 BACKEND_URL 空白）或讀不到時，改用網站內建的 products.js 和 config.js，訂購頁不會停擺。
  *   - 在 LINE 裡送出時，先把訂單送到後台：後台用試算表的價格重算、記一列、給訂單編號，聊天室訊息附上編號。
  *     後台記不到（網路、後台壞掉）時照樣把訂單傳到聊天室，訊息裡註明「沒有編號」，店家手動補記。不能因為後台讓客人下不了單。
+ *
+ * 2026-12-16 加綠界線上付款（付款方式「線上刷卡」「ATM轉帳」）：後台記好訂單後回傳簽好的綠界付款表單，
+ *   訂單照樣先傳到聊天室，再讓客人按「前往付款」到綠界付款頁。檢查碼在後台算，網頁上沒有金鑰。
  */
 (function () {
   'use strict';
@@ -455,6 +458,8 @@
     totalRows(pr).forEach(([k, v]) => lines.push(`${k}：${v}`));
     if (pr.note) lines.push(`備註：${pr.note}`);
     if (m.unrecorded) lines.push('（這張訂單沒有拿到編號，店家會手動登記）');
+    if (m.ecpay) lines.push('（線上付款：送出後在綠界付款頁付款）');
+    else if (ONLINE_PAYMENTS.includes(pr.payment)) lines.push('（線上付款沒有開成，店家會在聊天室跟你確認怎麼付款）');
     return lines.join('\n');
   }
 
@@ -608,6 +613,7 @@
         if (r.ok && r.orderNo && Array.isArray(r.lines)) {
           priced = r; // 用後台算的金額（試算表的價格）
           meta.orderNo = r.orderNo;
+          if (validEcpay(r.ecpay)) meta.ecpay = r.ecpay;
         } else if (BLOCKING.includes(r.code)) {
           await refreshAfterReject(r.code === 'SOLD_OUT' ? r.id : null);
           showFormError({ msg: r.message || '訂單有變動，請確認後再送出。' });
@@ -629,7 +635,8 @@
       renderCart();
       form.elements.namedItem('note').value = '';
       await sendOrderCard(card); // 卡片失敗不會丟錯（見 sendOrderCard），一定會走到「已傳送」
-      showResult('sent', text, null, meta.orderNo);
+      if (meta.ecpay) showResult('pay', text, null, meta.orderNo, meta.ecpay);
+      else showResult('sent', text, null, meta.orderNo);
     } catch (ex) {
       console.error('[jiuhe] 送出失敗', ex);
       showResult('failed', text, ex);
@@ -640,9 +647,39 @@
     }
   });
 
+  /* ---------- 綠界付款 ---------- */
+  // 跟 backend/Code.gs 的 ONLINE_PAYMENTS 一樣：試算表付款方式填這兩個字就走綠界
+  const ONLINE_PAYMENTS = ['線上刷卡', 'ATM轉帳'];
+  const ECPAY_ACTIONS = [
+    'https://payment-stage.ecpay.com.tw/Cashier/AioCheckOut/V5', // 測試環境
+    'https://payment.ecpay.com.tw/Cashier/AioCheckOut/V5',
+  ];
+  // 只接受綠界的網址、欄位是字串；後台回傳怪東西就不送客人去付款（訂單已經在聊天室，店家會處理）
+  function validEcpay(p) {
+    return !!(p && ECPAY_ACTIONS.includes(p.action) && p.fields && typeof p.fields.CheckMacValue === 'string' &&
+      Object.keys(p.fields).every((k) => /^\w+$/.test(k) && typeof p.fields[k] === 'string'));
+  }
+  // 綠界規定要由瀏覽器用表單 POST 過去
+  function goPay(p) {
+    const f = document.createElement('form');
+    f.method = 'POST';
+    f.action = p.action;
+    Object.keys(p.fields).forEach((k) => {
+      const i = document.createElement('input');
+      i.type = 'hidden';
+      i.name = k;
+      i.value = p.fields[k];
+      f.appendChild(i);
+    });
+    document.body.appendChild(f);
+    f.submit();
+  }
+
   /* ---------- 結果面板 ---------- */
-  function showResult(kind, text, ex, orderNo) {
+  function showResult(kind, text, ex, orderNo, ecpay) {
     const copy = {
+      pay: ['訂單已傳送，請付款', `${orderNo ? `訂單編號 ${esc(orderNo)}。` : ''}按下面的按鈕到綠界付款，付完款店家這邊會自動看到。` +
+        (ecpay && ecpay.action.indexOf('payment-stage') >= 0 ? '<br><b>（測試中：這是綠界的測試環境，不會真的扣款）</b>' : '')],
       sent: ['訂單已傳送', `${orderNo ? `訂單編號 ${esc(orderNo)}。` : ''}店家會在聊天室回覆確認金額和取貨時間。`],
       preview: ['訂單預覽', '預覽模式：還沒設定 LIFF ID，這份訂單不會送出。下面是店家會收到的訊息。'],
       fallback: ['改用聊天室傳送', '這個網頁不是從店家的 LINE 聊天室打開的，沒辦法直接送出。請把下面的內容傳到究喝茶莊的聊天室。'],
@@ -652,12 +689,18 @@
     $('#result-msg').innerHTML = copy[1];
     const ta = $('#result-text');
     ta.value = text;
-    ta.hidden = kind === 'sent';
+    ta.hidden = kind === 'sent' || kind === 'pay';
     const actions = $('#result-actions');
     actions.innerHTML = '';
     const add = (html) => { actions.insertAdjacentHTML('beforeend', html); return actions.lastElementChild; };
 
-    if (kind === 'sent') {
+    if (kind === 'pay') {
+      add('<button type="button" class="btn btn-dark">前往綠界付款</button>').addEventListener('click', (e) => {
+        e.currentTarget.disabled = true;
+        e.currentTarget.textContent = '前往付款頁…';
+        goPay(ecpay);
+      });
+    } else if (kind === 'sent') {
       if (window.liff && state.mode === 'liff' && window.liff.isInClient()) {
         add('<button type="button" class="btn btn-dark">回到聊天室</button>').addEventListener('click', () => window.liff.closeWindow());
       }

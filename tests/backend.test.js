@@ -175,4 +175,64 @@ test('寫進試算表前擋掉公式、保住電話開頭的 0', () => {
   assert.strictEqual(row[18], 'req-1');
 });
 
+/* ---------- 綠界 ---------- */
+const crypto = require('crypto');
+const sha256 = (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+const ecpayCheckMac = run('ecpayCheckMac');
+const buildEcpayFields = run('buildEcpayFields');
+const ecpayNotifyStatus = run('ecpayNotifyStatus');
+// 綠界公開的測試帳號（官方文件「測試介接資訊」，誰都可以用，不會真的扣款）
+const TEST_KEY = 'pwFHCqoQZGmho4w6';
+const TEST_IV = 'EkRm7iFT261dpevs';
+
+test('綠界檢查碼：跟官方文件「檢查碼機制」的範例算出一樣的值', () => {
+  const params = {
+    TradeDesc: '促銷方案', PaymentType: 'aio', MerchantTradeDate: '2023/03/12 15:30:23', MerchantTradeNo: 'ecpay20230312153023',
+    MerchantID: '3002607', ReturnURL: 'https://www.ecpay.com.tw/receive.php', ItemName: 'Apple iphone 15',
+    TotalAmount: '30000', ChoosePayment: 'ALL', EncryptType: '1',
+  };
+  assert.strictEqual(ecpayCheckMac(params, TEST_KEY, TEST_IV, sha256), '6C51C9E6888DE861FD62FB1DD17029FC742634498FD813DC43D4243B5685B840');
+  // CheckMacValue 自己不算進去
+  assert.strictEqual(ecpayCheckMac(Object.assign({ CheckMacValue: 'X' }, params), TEST_KEY, TEST_IV, sha256), '6C51C9E6888DE861FD62FB1DD17029FC742634498FD813DC43D4243B5685B840');
+});
+
+const onlineCatalog = () => buildCatalog(Object.assign(tables(), {
+  pickups: [{ 上架: true, 名稱: '到店自取', 需要地址: false, 付款方式: '到店付款、線上刷卡、ATM轉帳', 運費: 0, 滿多少免運: '', 系統代號: 'store' }],
+}));
+const now = { y: 2026, M: 12, d: 16, h: 9, m: 5, s: 7 };
+
+test('綠界付款表單：金額用後台算的、訂單編號放在 CustomField1、ATM 多帶期限和取號通知', () => {
+  const c = onlineCatalog();
+  const priced = priceOrder(c, Object.assign(baseOrder(), { pickup: 'store', payment: '線上刷卡' }));
+  assert.ok(priced.ok, priced.message);
+  const f = buildEcpayFields({ orderNo: '261216-003', priced, merchantId: '3002607', returnUrl: 'https://example.com/exec', now, rand: 'AB12' });
+  assert.strictEqual(f.MerchantTradeNo, 'JH261216003AB12');
+  assert.ok(f.MerchantTradeNo.length <= 20 && /^[0-9A-Za-z]+$/.test(f.MerchantTradeNo));
+  assert.strictEqual(f.MerchantTradeDate, '2026/12/16 09:05:07');
+  assert.strictEqual(f.TotalAmount, String(priced.total));
+  assert.strictEqual(f.ChoosePayment, 'Credit');
+  assert.strictEqual(f.CustomField1, '261216-003');
+  assert.ok(f.ItemName.length <= 400 && f.ItemName.indexOf('#') > 0 === (priced.lines.length + priced.addonLines.length > 1));
+  assert.strictEqual(f.ExpireDate, undefined);
+  const atm = buildEcpayFields({ orderNo: '261216-003', priced: Object.assign({}, priced, { payment: 'ATM轉帳' }), merchantId: '3002607', returnUrl: 'https://example.com/exec', now, rand: 'AB12' });
+  assert.strictEqual(atm.ChoosePayment, 'ATM');
+  assert.strictEqual(atm.ExpireDate, '3');
+  assert.strictEqual(atm.PaymentInfoURL, 'https://example.com/exec');
+  assert.strictEqual(buildEcpayFields({ orderNo: '261216-003', priced: Object.assign({}, priced, { payment: '到店付款' }), merchantId: '3002607', returnUrl: 'x', now, rand: 'AB12' }), null);
+});
+
+test('綠界通知：付款成功、模擬付款、ATM 取號、金額不符、重送', () => {
+  const ok = { RtnCode: '1', RtnMsg: '交易成功', TradeNo: '2612160905071234', TradeAmt: '750', PaymentDate: '2026/12/16 09:06:00', PaymentType: 'Credit_CreditCard', SimulatePaid: '0' };
+  assert.strictEqual(ecpayNotifyStatus(ok, { total: 750, status: '等待線上付款' }).status, '已付款｜信用卡｜2026/12/16 09:06:00｜綠界 2612160905071234');
+  assert.ok(/^模擬付款/.test(ecpayNotifyStatus(Object.assign({}, ok, { SimulatePaid: '1' }), { total: 750, status: '等待線上付款' }).status));
+  // 已經記成已付款：綠界重送通知，不要再改
+  assert.strictEqual(ecpayNotifyStatus(ok, { total: 750, status: '已付款｜信用卡｜…' }).status, undefined);
+  // 金額對不上：不記成已付款
+  assert.strictEqual(ecpayNotifyStatus(Object.assign({}, ok, { TradeAmt: '1' }), { total: 750, status: '等待線上付款' }).ok, false);
+  assert.strictEqual(ecpayNotifyStatus(ok, null).ok, false);
+  const atm = { RtnCode: '2', TradeNo: '2612160905079999', TradeAmt: '750', PaymentType: 'ATM_TAISHIN', BankCode: '812', vAccount: '9103522175887271', ExpireDate: '2026/12/19' };
+  assert.strictEqual(ecpayNotifyStatus(atm, { total: 750, status: '等待線上付款' }).status, '等待轉帳｜ATM 812-9103522175887271｜期限 2026/12/19｜綠界 2612160905079999');
+  assert.ok(/^付款沒成功/.test(ecpayNotifyStatus(Object.assign({}, ok, { RtnCode: '10100058', RtnMsg: '付款失敗' }), { total: 750, status: '等待線上付款' }).status));
+});
+
 console.log(`\n${passed} 項都通過`);
