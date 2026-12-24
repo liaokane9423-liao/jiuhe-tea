@@ -27,6 +27,8 @@
  *
  * 下面分兩種函式：
  *   - 純計算（buildCatalog、priceOrder…）：不碰 Google 的服務，本機用 node 跑 tests/backend.test.js 測得到。
+ *     這裡面的函式名稱沒有底線，任何打得開網頁的人都叫得到（Apps Script 的 google.script.run），
+ *     所以不能寫會動到試算表、寄訊息的東西；要動到的一律在名稱最後加底線。
  *   - 結尾有底線的（doGet、placeOrder_…）：要用到試算表、網路，只能在 Apps Script 上跑。
  */
 
@@ -269,7 +271,8 @@ function nextOrderNo(today, existingNos) {
 // 電話開頭的 0 會被試算表吃掉。這兩種前面都加 ' 讓它保持文字。
 function safeCell_(v) {
   if (typeof v !== 'string') return v;
-  return /^[=+\-@]/.test(v) || /^0\d/.test(v) ? `'${v}` : v;
+  // 全形的 ＝＋－＠ 和前面夾空白、看不見的字也一起擋（2026-12-24）
+  return /^[\s\u200b-\u200d\u2060\ufeff]*[=+\-@＝＋－＠]/.test(v) || /^0\d/.test(v) ? `'${v}` : v;
 }
 
 // 訂單分頁的一列，順序要跟試算表「訂單」的表頭一樣
@@ -296,6 +299,35 @@ function orderRow_(orderNo, now, priced, lineName, userId, requestId) {
     userId,
     requestId,
   ].map(safeCell_);
+}
+
+/**
+ * 送去問 LINE 之前先自己看一眼 ID token：格式、是不是發給我們的 channel、過期了沒。
+ * 這裡沒有驗簽章（那是 LINE 的 verify 在做），只是先擋掉亂送的東西，免得有人狂送假的把每天連外次數用完。
+ */
+function tokenLooksOk(idToken, channelId, nowSec) {
+  const parts = text_(idToken).split('.');
+  if (parts.length !== 3 || text_(idToken).length > 4000) return false;
+  try {
+    const bytes = b64Decode_(parts[1].replace(/-/g, '+').replace(/_/g, '/'));
+    const p = JSON.parse(decodeURIComponent(bytes.map((b) => `%${(b & 255).toString(16).padStart(2, '0')}`).join('')));
+    return p.aud === channelId && Number(p.exp) > nowSec - 300;
+  } catch (ex) {
+    return false;
+  }
+}
+
+// 同一個 LINE 帳號短時間內下太多張 → 先擋下來（避免有人灌假訂單）。rows 是「訂單」最近的列
+const ORDER_LIMIT = { count: 5, minutes: 10 };
+function tooManyOrders(rows, userId, nowMs) {
+  const since = nowMs - ORDER_LIMIT.minutes * 60 * 1000;
+  return rows.filter((r) => r[17] === userId && new Date(r[1]).getTime() >= since).length >= ORDER_LIMIT.count;
+}
+
+// 同一次送出被重送：同一個人、同一個 requestId、同一個金額才算。少比一樣，就可能拿別張訂單的編號來付款
+function findDuplicate(rows, requestId, userId, total) {
+  if (!requestId) return null;
+  return rows.find((r) => r[18] === requestId && r[17] === userId && Number(r[14]) === Number(total)) || null;
 }
 
 /* ---------- 綠界（ECPay）：純計算 ---------- */
@@ -357,25 +389,32 @@ function buildEcpayFields(o) {
 /**
  * 綠界打回來的通知 → 「付款狀態」要寫什麼。檢查碼要先驗過再呼叫這個。
  * row: { total, status }（訂單分頁那一列的總金額、目前的付款狀態）
- * 回傳 { ok, status?（要寫進去的字，沒有就不改）, reason? }
+ * env: 'prod' 才是真的收錢；其他（測試環境）一律寫「測試」，不會寫成「已付款」。
+ *   2026-12-24 資安檢查：測試環境的 HashKey／HashIV 是綠界公開在文件上的，誰都能算出正確的檢查碼、假裝付款成功，
+ *   測試卡刷過也會回「成功」。所以測試環境的付款狀態不能跟真的收到錢長得一樣，也不能讓它改掉別人的訂單狀態。
+ * 回傳 { ok, status?（要寫進去的字，沒有就不改）, reason?, write?（false = 對不上時只記 log，不寫進試算表） }
  */
-function ecpayNotifyStatus(p, row) {
-  if (!row) return { ok: false, reason: '找不到這張訂單' };
-  if (Number(p.TradeAmt) !== Number(row.total)) return { ok: false, reason: `金額不符：綠界 ${p.TradeAmt}，訂單 ${row.total}` };
+function ecpayNotifyStatus(p, row, env) {
+  const real = env === 'prod';
+  const test = real ? '' : '【測試】';
+  if (!row) return { ok: false, reason: '找不到這張訂單', write: false };
   const current = text_(row.status);
-  if (/^已付款/.test(current)) return { ok: true }; // 已經記過（綠界會重送通知），不要蓋掉
+  if (/^已付款/.test(current)) return { ok: true }; // 已經記過（綠界會重送通知），不要蓋掉。要放在比金額前面，金額不符的通知才蓋不掉已付款
+  if (Number(p.TradeAmt) !== Number(row.total)) return { ok: false, reason: `金額不符：綠界 ${p.TradeAmt}，訂單 ${row.total}`, write: real };
+  if (!real && /^測試付款/.test(current)) return { ok: true };
   const code = String(p.RtnCode);
   const tradeNo = text_(p.TradeNo);
   const type = /^Credit/.test(p.PaymentType) ? '信用卡' : /^ATM/.test(p.PaymentType) ? 'ATM' : text_(p.PaymentType);
   if (code === '1') {
     if (String(p.SimulatePaid) === '1') return { ok: true, status: `模擬付款（測試，沒有真的收到錢）綠界 ${tradeNo}` };
+    if (!real) return { ok: true, status: `測試付款（沒有真的收到錢，不要出貨）｜${type}｜${text_(p.PaymentDate)}｜綠界 ${tradeNo}` };
     return { ok: true, status: `已付款｜${type}｜${text_(p.PaymentDate)}｜綠界 ${tradeNo}` };
   }
   if (code === '2' && p.vAccount) {
-    if (/^等待轉帳/.test(current)) return { ok: true };
-    return { ok: true, status: `等待轉帳｜ATM ${text_(p.BankCode)}-${text_(p.vAccount)}｜期限 ${text_(p.ExpireDate)}｜綠界 ${tradeNo}` };
+    if (/^(【測試】)?等待轉帳/.test(current)) return { ok: true };
+    return { ok: true, status: `${test}等待轉帳｜ATM ${text_(p.BankCode)}-${text_(p.vAccount)}｜期限 ${text_(p.ExpireDate)}｜綠界 ${tradeNo}` };
   }
-  return { ok: true, status: `付款沒成功（${code} ${text_(p.RtnMsg)}）` };
+  return { ok: true, status: `${test}付款沒成功（${code} ${text_(p.RtnMsg)}）` };
 }
 
 /* ---------- 綠界電子發票、超商取貨：純計算 ---------- */
@@ -520,14 +559,14 @@ function parseShipmentReply(t) {
 }
 
 // 綠界的物流狀態通知 → 「物流」欄要寫什麼（只認常見的幾個，其他照綠界的訊息寫）
-function shipmentStatusText(p) {
+function shipmentStatusText(p, env) {
   const code = String(p.RtnCode);
   const known = {
     300: '寄件單已建立，等店家寄件', 2067: '客人已取貨', 3022: '客人已取貨', 2073: '已到取貨門市', 3018: '已到取貨門市',
     2074: '客人 7 天沒取貨，會退回', 3020: '客人 7 天沒取貨，會退回', 2030: '已到物流中心', 3024: '已到物流中心',
   }[code] || text_(p.RtnMsg) || `狀態 ${code}`;
   const no = text_(p.CVSPaymentNo) + (p.CVSValidationNo ? ` ${text_(p.CVSValidationNo)}` : '');
-  return `${CVS_NAMES[p.LogisticsSubType] || '超商'}｜${known}｜寄件代碼 ${no}｜綠界物流 ${text_(p.AllPayLogisticsID)}`;
+  return `${env === 'stage' ? '【測試】' : ''}${CVS_NAMES[p.LogisticsSubType] || '超商'}｜${known}｜寄件代碼 ${no}｜綠界物流 ${text_(p.AllPayLogisticsID)}`;
 }
 
 /* AES-128-CBC（PKCS7）。Apps Script 沒有內建 AES，電子發票的 Data 要用它加密，所以自己寫一份。bytes 都是 0–255 的陣列 */
@@ -672,7 +711,9 @@ function doPost(e) {
   if (prm.CheckMacValue) return ContentService.createTextOutput(handleEcpayNotify_(prm));
   if (prm.CVSStoreID) return cvsMapReply_(prm);
   try {
-    const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    const raw = (e && e.postData && e.postData.contents) || '{}';
+    if (raw.length > 30000) return json_({ ok: false, code: 'BAD_ACTION', message: '資料太長' });
+    const body = JSON.parse(raw);
     if (body.action === 'order') return json_(placeOrder_(body));
     return json_({ ok: false, code: 'BAD_ACTION', message: '不認得的請求' });
   } catch (ex) {
@@ -721,6 +762,7 @@ function getCatalogCached_() {
   const hit = cache.get(CATALOG_CACHE_KEY);
   if (hit) return JSON.parse(hit);
   const catalog = getCatalog_();
+  catalog.warnings = []; // 給店家看的提醒（哪一列填錯），不要公開給所有人；店家從選單「立刻更新訂購頁」看
   cache.put(CATALOG_CACHE_KEY, JSON.stringify(catalog), CATALOG_CACHE_SECONDS);
   return catalog;
 }
@@ -748,7 +790,7 @@ function refreshCatalog() {
 
 // 問 LINE 這個 ID token 是不是真的、是不是我們的 channel 發的。成功回傳 { userId, name }，失敗回傳 null
 function verifyIdToken_(idToken) {
-  if (!idToken) return null;
+  if (!tokenLooksOk(idToken, LINE_LOGIN_CHANNEL_ID, Date.now() / 1000)) return null;
   const res = UrlFetchApp.fetch('https://api.line.me/oauth2/v2.1/verify', {
     method: 'post',
     payload: { id_token: idToken, client_id: LINE_LOGIN_CHANNEL_ID },
@@ -782,10 +824,11 @@ function placeOrder_(body) {
   lock.waitLock(10000); // 同時兩張訂單時，訂單編號才不會重複
   try {
     const recent = recentRows_(sheet, 300);
-    if (requestId) {
-      // 同一次送出被重送（網路重試）→ 回傳原本那張，不要記兩次
-      const dup = recent.find((r) => r[18] === requestId);
-      if (dup) return Object.assign({}, priced, { orderNo: dup[0], duplicate: true }, online ? { ecpay: ecpayForm_(dup[0], priced) } : {});
+    // 同一次送出被重送（網路重試）→ 回傳原本那張，不要記兩次
+    const dup = findDuplicate(recent, requestId, who.userId, priced.total);
+    if (dup) return Object.assign({}, priced, { orderNo: dup[0], duplicate: true }, online ? { ecpay: ecpayForm_(dup[0], priced) } : {});
+    if (tooManyOrders(recent, who.userId, Date.now())) {
+      return { ok: false, code: 'RATE', message: '你剛剛已經送出好幾張訂單了，請等 10 分鐘，或直接在聊天室跟店家說。' };
     }
     const today = Utilities.formatDate(new Date(), TIME_ZONE, 'yyMMdd');
     const orderNo = nextOrderNo(today, recent.map((r) => r[0]));
@@ -875,16 +918,16 @@ function handleEcpayNotify_(p) {
         const v = sheet.getRange(rowNum, 1, 1, 15).getValues()[0];
         return { status: v[3], total: v[14] };
       })();
-      const r = ecpayNotifyStatus(p, row);
+      const r = ecpayNotifyStatus(p, row, cfg.env);
       if (!r.ok) {
         console.warn('綠界通知沒記：', r.reason, p.MerchantTradeNo);
-        if (row) sheet.getRange(rowNum, 4).setValue(`要確認：${r.reason}（綠界 ${text_(p.TradeNo)}）`);
+        if (row && r.write) sheet.getRange(rowNum, 4).setValue(`要確認：${r.reason}（綠界 ${text_(p.TradeNo)}）`);
         return '1|OK';
       }
       if (r.status) {
         sheet.getRange(rowNum, 4).setValue(safeCell_(r.status));
         // 付款成功 → 開發票、建超商寄件單。測試環境的模擬付款也做，才測得到
-        if (/^已付款/.test(r.status) || (cfg.env === 'stage' && /^模擬付款/.test(r.status))) paidRow = rowNum;
+        if (/^已付款/.test(r.status) || (cfg.env === 'stage' && /^(模擬付款|測試付款)/.test(r.status))) paidRow = rowNum;
       }
     } finally {
       lock.releaseLock();
@@ -1025,7 +1068,7 @@ function createShipment_(sheet, rowNum) {
   const text = res.getContentText();
   const reply = parseShipmentReply(text);
   if (!reply) return fail(text_(text).replace(/^0\|/, '') || `HTTP ${res.getResponseCode()}`);
-  sheet.getRange(rowNum, col).setValue(safeCell_(shipmentStatusText(Object.assign({ RtnCode: 300 }, reply, { LogisticsSubType: cvs.sub }))));
+  sheet.getRange(rowNum, col).setValue(safeCell_(shipmentStatusText(Object.assign({ RtnCode: 300 }, reply, { LogisticsSubType: cvs.sub }), cfg.env)));
   return `寄件單建好了，寄件代碼 ${text_(reply.CVSPaymentNo)} ${text_(reply.CVSValidationNo)}`.trim();
 }
 
@@ -1046,7 +1089,7 @@ function handleShipmentNotify_(p) {
       const key = `綠界物流 ${text_(p.AllPayLogisticsID)}`;
       for (let i = vals.length - 1; i >= 0; i--) {
         if (text_(vals[i][0]).endsWith(key)) {
-          sheet.getRange(i + 2, col).setValue(safeCell_(shipmentStatusText(p)));
+          sheet.getRange(i + 2, col).setValue(safeCell_(shipmentStatusText(p, cfg.env)));
           break;
         }
       }

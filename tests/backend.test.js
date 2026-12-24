@@ -223,16 +223,16 @@ test('綠界付款表單：金額用後台算的、訂單編號放在 CustomFiel
 
 test('綠界通知：付款成功、模擬付款、ATM 取號、金額不符、重送', () => {
   const ok = { RtnCode: '1', RtnMsg: '交易成功', TradeNo: '2612160905071234', TradeAmt: '750', PaymentDate: '2026/12/16 09:06:00', PaymentType: 'Credit_CreditCard', SimulatePaid: '0' };
-  assert.strictEqual(ecpayNotifyStatus(ok, { total: 750, status: '等待線上付款' }).status, '已付款｜信用卡｜2026/12/16 09:06:00｜綠界 2612160905071234');
-  assert.ok(/^模擬付款/.test(ecpayNotifyStatus(Object.assign({}, ok, { SimulatePaid: '1' }), { total: 750, status: '等待線上付款' }).status));
+  assert.strictEqual(ecpayNotifyStatus(ok, { total: 750, status: '等待線上付款' }, 'prod').status, '已付款｜信用卡｜2026/12/16 09:06:00｜綠界 2612160905071234');
+  assert.ok(/^模擬付款/.test(ecpayNotifyStatus(Object.assign({}, ok, { SimulatePaid: '1' }), { total: 750, status: '等待線上付款' }, 'prod').status));
   // 已經記成已付款：綠界重送通知，不要再改
-  assert.strictEqual(ecpayNotifyStatus(ok, { total: 750, status: '已付款｜信用卡｜…' }).status, undefined);
+  assert.strictEqual(ecpayNotifyStatus(ok, { total: 750, status: '已付款｜信用卡｜…' }, 'prod').status, undefined);
   // 金額對不上：不記成已付款
-  assert.strictEqual(ecpayNotifyStatus(Object.assign({}, ok, { TradeAmt: '1' }), { total: 750, status: '等待線上付款' }).ok, false);
-  assert.strictEqual(ecpayNotifyStatus(ok, null).ok, false);
+  assert.strictEqual(ecpayNotifyStatus(Object.assign({}, ok, { TradeAmt: '1' }), { total: 750, status: '等待線上付款' }, 'prod').ok, false);
+  assert.strictEqual(ecpayNotifyStatus(ok, null, 'prod').ok, false);
   const atm = { RtnCode: '2', TradeNo: '2612160905079999', TradeAmt: '750', PaymentType: 'ATM_TAISHIN', BankCode: '812', vAccount: '9103522175887271', ExpireDate: '2026/12/19' };
-  assert.strictEqual(ecpayNotifyStatus(atm, { total: 750, status: '等待線上付款' }).status, '等待轉帳｜ATM 812-9103522175887271｜期限 2026/12/19｜綠界 2612160905079999');
-  assert.ok(/^付款沒成功/.test(ecpayNotifyStatus(Object.assign({}, ok, { RtnCode: '10100058', RtnMsg: '付款失敗' }), { total: 750, status: '等待線上付款' }).status));
+  assert.strictEqual(ecpayNotifyStatus(atm, { total: 750, status: '等待線上付款' }, 'prod').status, '等待轉帳｜ATM 812-9103522175887271｜期限 2026/12/19｜綠界 2612160905079999');
+  assert.ok(/^付款沒成功/.test(ecpayNotifyStatus(Object.assign({}, ok, { RtnCode: '10100058', RtnMsg: '付款失敗' }), { total: 750, status: '等待線上付款' }, 'prod').status));
 });
 
 /* ---------- 電子發票、超商取貨 ---------- */

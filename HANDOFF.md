@@ -22,7 +22,7 @@
    - 把 4 個檔案換成新的（或刪掉 2–4，把完整的 `Code.gs` 貼進 `程式碼.gs`），
    - 再按「部署 → 管理部署作業 → 編輯 → 新版本」。**要更新原本那個部署**，網址才不會變；開新部署會換網址，前端就連不到了。
    - 只推 GitHub 不會改到後台。現在線上是 2026-12-19 部署的版本 3，等於 `main` 的 `backend/Code.gs`。
-3. **測試**：`node tests/backend.test.js`（後台計算、綠界檢查碼、物流欄位，19 項）。前端用 `tests/liff-mock.html`，說明在 `README.md`。
+3. **測試**：`node tests/backend.test.js`（後台計算、綠界檢查碼、物流欄位，19 項）和 `node tests/backend-security.test.js`（假付款通知、灌訂單、塞公式，13 項）。前端用 `tests/liff-mock.html`，說明在 `README.md`。
 4. **分支**：兩個 AI 不要同時改同一個檔案。各自開分支，改完再合進 `main`。`main` 一推就上線，推之前先問店主。
 5. **上正式環境要店主同意**：把 `ECPAY_ENV` 改成 `prod`、換正式金鑰，都要店主說好才做。
 
@@ -42,7 +42,8 @@
 - 測完要：看「訂單」的付款狀態、物流欄是否正確 → 把上面兩個測試選項收掉。
 
 還沒合進 `main` 的分支：
-- `auto-stock-notify`：下單自動扣庫存、已出貨用 LINE 通知客人、每天傳訂單摘要。是從綠界之前的版本分出來的，**合進 `main` 時 `backend/Code.gs` 會衝突**，要手動合併，合完再跑測試、再部署。需要的指令碼屬性看那個分支的 `backend/README.md`。
+- `auto-stock-notify`：下單自動扣庫存、已出貨用 LINE 通知客人、每天傳訂單摘要。是從綠界之前的版本分出來的，**合進 `main` 時 `backend/Code.gs` 會衝突**，要手動合併，合完再跑測試、再部署。
+  合的時候把 `checkShipments`、`sendDailySummary`、`sendSummaryNow`、`setupAutomation` 改成名稱結尾有底線（觸發條件和選單也跟著改）：`main` 有門市地圖那頁，沒底線的函式任何客人都叫得到，等於能讓別人亂發 LINE 訊息。需要的指令碼屬性看那個分支的 `backend/README.md`。
 - `update-privacy-policy`：隱私權政策更新（保存 5 年、聯絡信箱）。等店主說好才上線；正式營運前聯絡信箱要換成店裡的信箱。
 - `ecpay-test`、`ecpay-invoice-cvs`：已經合進 `main`，可以不管。
 

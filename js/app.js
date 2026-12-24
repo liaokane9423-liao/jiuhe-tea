@@ -663,7 +663,7 @@
     if (!idToken) return { ok: false, code: 'NO_TOKEN' };
     const body = {
       action: 'order',
-      requestId: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+      requestId: `${Date.now().toString(36)}-${Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(36).padStart(2, '0')).join('')}`,
       idToken,
       items: state.cart.map((it) => ({ id: it.id, v: it.v, qty: it.qty })),
       addons: addonEntries().map((id) => ({ id, qty: state.addons[id] })),
@@ -682,7 +682,8 @@
     }
   }
   // 後台說「這張單有問題」（售完、下架、資料不對）→ 不送出，讓客人改。其他失敗（網路、身分）→ 照樣送出
-  const BLOCKING = ['SOLD_OUT', 'NOT_FOUND', 'INVALID'];
+  // RATE：同一個 LINE 帳號 10 分鐘內送出太多張（2026-12-24 加，防灌單）
+  const BLOCKING = ['SOLD_OUT', 'NOT_FOUND', 'INVALID', 'RATE'];
 
   async function refreshAfterReject(soldOutId) {
     await loadCatalog();
