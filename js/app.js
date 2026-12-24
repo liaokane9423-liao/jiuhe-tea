@@ -656,21 +656,36 @@
   }
 
   /* ---------- 後台記訂單 ---------- */
+  // 同一張訂單每次送出都要用同一個 requestId，後台靠它認出「重送」，回傳原本那張、不再記一次。
+  // 2026-12-24 以前每按一次送出就換一個新的：後台記好了、LINE 那步卻失敗，客人再按一次，試算表就多一張一樣的訂單。
+  // 訂單內容改過、或已經傳送成功（done）→ 下一張用新的。只放在記憶體，不存到手機裡。
+  function createRequestIds(newId) {
+    let last = null; // { key, id }
+    return {
+      forOrder(order) {
+        const key = JSON.stringify(order);
+        if (!last || last.key !== key) last = { key, id: newId() };
+        return last.id;
+      },
+      done() { last = null; },
+    };
+  } // createRequestIds 結束（tests/request-id.test.js 會單獨拿這個函式來測）
+  const requestIds = createRequestIds(() => `${Date.now().toString(36)}-${
+    Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(36).padStart(2, '0')).join('')}`);
+
   // 回傳後台的結果；網路壞掉、拿不到 LINE 身分時回傳 { ok: false, code }，交給呼叫的人決定怎麼辦
   async function recordOrder(d) {
     let idToken = null;
     try { idToken = window.liff.getIDToken(); } catch (ex) { /* 沒開 openid 權限時拿不到 */ }
     if (!idToken) return { ok: false, code: 'NO_TOKEN' };
-    const body = {
-      action: 'order',
-      requestId: `${Date.now().toString(36)}-${Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(36).padStart(2, '0')).join('')}`,
-      idToken,
+    const order = {
       items: state.cart.map((it) => ({ id: it.id, v: it.v, qty: it.qty })),
       addons: addonEntries().map((id) => ({ id, qty: state.addons[id] })),
       name: d.name, phone: d.phone, pickup: d.pickup.id, address: d.address, payment: d.payment, note: d.note,
     };
-    if (d.cvsStore) body.cvsStore = d.cvsStore;
-    if (d.invoice) body.invoice = d.invoice;
+    if (d.cvsStore) order.cvsStore = d.cvsStore;
+    if (d.invoice) order.invoice = d.invoice;
+    const body = { action: 'order', requestId: requestIds.forOrder(order), idToken, ...order };
     try {
       // 不設 Content-Type（預設 text/plain）：瀏覽器才不會先送 CORS 預檢，Apps Script 不處理預檢
       const res = await withTimeout(fetch(CFG.BACKEND_URL, { method: 'POST', body: JSON.stringify(body) }), 15000);
@@ -739,6 +754,7 @@
       const card = tryBuildOrderCard(priced, meta);
       await window.liff.sendMessages([{ type: 'text', text }]);
       // 文字那則 resolve 才算下單成功，這時才清空；失敗就保留，客人不用重挑
+      requestIds.done();
       state.cart = [];
       state.addons = {};
       saveCart();

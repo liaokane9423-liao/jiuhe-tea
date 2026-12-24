@@ -38,6 +38,7 @@ cd ~/Projects/jiuhe-tea && python3 -m http.server 8766 --bind 127.0.0.1
 - http://127.0.0.1:8766/tests/liff-mock.html?backend=ok：加上假後台（用真的 `backend/Code.gs` 算），茶單從後台讀、訂單有編號、金額照後台算。
   其他情況：`?backend=soldout`、`?backend=down`、`?backend=auth`、`?notoken=1`，說明在 `tests/backend-mock.js` 開頭
 - 後台的計算：`node tests/backend.test.js`
+- 重按送出不會重複記單：`node tests/request-id.test.js`
 - http://127.0.0.1:8766/tests/liff-mock.html?fail=1：模擬 LINE 回傳錯誤，訂單要保留，給「複製／開啟聊天室」
 - http://127.0.0.1:8766/tests/liff-mock.html?ctx=external：模擬在 LINE 裡打開、但不是從聊天室打開，改用複製
 - http://127.0.0.1:8766/tests/liff-mock.html?browser=1：模擬一般瀏覽器或 LINE 內建瀏覽器，不初始化 LIFF、不登入，改用複製
