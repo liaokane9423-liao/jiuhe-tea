@@ -342,4 +342,33 @@ test('超商寄件單：代收貨款金額、寄件人、門市代號；回應�
   assert.ok(/客人已取貨/.test(shipmentStatusText({ RtnCode: '2067', LogisticsSubType: 'UNIMARTC2C', AllPayLogisticsID: '1718546' })));
 });
 
+test('綠界主動查詢：查詢欄位、解析回覆、已付款才記', () => {
+  const ecpayQueryFields = run('ecpayQueryFields');
+  const parseQueryString = run('parseQueryString');
+  const queryToPayment = run('queryToPayment');
+  const f = plain(ecpayQueryFields('3002607', 'JH261230001DC51', 1798632400.7));
+  assert.deepStrictEqual(f, { MerchantID: '3002607', MerchantTradeNo: 'JH261230001DC51', TimeStamp: '1798632400' });
+  assert.match(ecpayCheckMac(f, TEST_KEY, TEST_IV, sha256), /^[0-9A-F]{64}$/);
+  // 綠界回的格式：a=1&b=2，空白是 +，中文會編碼。檢查碼用同一套算
+  const reply = { MerchantID: '3002607', MerchantTradeNo: 'JH261230001DC51', StoreID: '', TradeNo: '2612302004051234', TradeAmt: '2410',
+    PaymentDate: '2026/12/30 20:06:20', PaymentType: 'Credit_CreditCard', HandlingCharge: '0', PaymentTypeChargeFee: '0',
+    TradeDate: '2026/12/30 20:04:05', TradeStatus: '1', ItemName: '杉林溪金萱 4兩 x2', CustomField1: '261230-001',
+    CustomField2: '', CustomField3: '', CustomField4: '' };
+  reply.CheckMacValue = ecpayCheckMac(reply, TEST_KEY, TEST_IV, sha256);
+  const text = Object.keys(reply).map((k) => `${k}=${encodeURIComponent(reply[k]).replace(/%20/g, '+')}`).join('&');
+  const q = plain(parseQueryString(text));
+  assert.strictEqual(q.PaymentDate, '2026/12/30 20:06:20');
+  assert.strictEqual(q.ItemName, '杉林溪金萱 4兩 x2');
+  assert.strictEqual(ecpayCheckMac(q, TEST_KEY, TEST_IV, sha256), q.CheckMacValue);
+  const pay = plain(queryToPayment(q));
+  assert.strictEqual(pay.RtnCode, '1');
+  assert.strictEqual(pay.CustomField1, '261230-001');
+  // 測試環境：記成「測試付款」，不是「已付款」
+  assert.ok(/^測試付款/.test(ecpayNotifyStatus(pay, { total: 2410, status: '等待線上付款' }, 'stage').status));
+  assert.ok(/^已付款｜信用卡/.test(ecpayNotifyStatus(pay, { total: 2410, status: '等待線上付款' }, 'prod').status));
+  // 還沒付（0）或查不到（10200095）→ 不記
+  assert.strictEqual(queryToPayment(Object.assign({}, q, { TradeStatus: '0' })), null);
+  assert.strictEqual(queryToPayment(Object.assign({}, q, { TradeStatus: '10200095' })), null);
+});
+
 console.log(`\n${passed} 項都通過`);

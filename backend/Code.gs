@@ -48,6 +48,14 @@ const ECPAY_ENDPOINTS = {
   stage: 'https://payment-stage.ecpay.com.tw/Cashier/AioCheckOut/V5', // 測試環境，不會真的扣款
   prod: 'https://payment.ecpay.com.tw/Cashier/AioCheckOut/V5',
 };
+// 查詢訂單（QueryTradeInfo）：綠界的付款通知沒進來時，店家可以從選單主動去問付款結果
+const ECPAY_QUERY = {
+  stage: 'https://payment-stage.ecpay.com.tw/Cashier/QueryTradeInfo/V5',
+  prod: 'https://payment.ecpay.com.tw/Cashier/QueryTradeInfo/V5',
+};
+const TRADE_NO_HEADER = '綠界交易編號'; // 訂單分頁自動加的欄：送去綠界的 MerchantTradeNo，查詢要用
+const ECPAY_LOG_SHEET = '綠界紀錄'; // 每次收到綠界付款通知、每次主動查詢，都記一列（2026-12-31 加，查通知有沒有進來）
+
 // 客人在綠界付完款按「返回商店」回到的地方（LINE 裡的訂購頁）。綠界不會在這裡帶付款結果，結果走伺服器通知
 const SHOP_BACK_URL = 'https://liff.line.me/2013072331-6jA0VJF6';
 const ATM_EXPIRE_DAYS = 3; // ATM 虛擬帳號幾天內要轉（綠界可以設 1–60 天）
@@ -417,6 +425,30 @@ function ecpayNotifyStatus(p, row, env) {
   return { ok: true, status: `${test}付款沒成功（${code} ${text_(p.RtnMsg)}）` };
 }
 
+// 查詢訂單要送的欄位（還沒算檢查碼）。tsSec：現在的 Unix 秒數，綠界只收 3 分鐘內的
+function ecpayQueryFields(merchantId, tradeNo, tsSec) {
+  return { MerchantID: text_(merchantId), MerchantTradeNo: text_(tradeNo), TimeStamp: String(Math.floor(tsSec)) };
+}
+// 綠界回的 a=1&b=2 → 物件（+ 是空白）
+function parseQueryString(t) {
+  const out = {};
+  text_(t).split('&').forEach((kv) => {
+    if (!kv) return;
+    const i = kv.indexOf('=');
+    const dec = (x) => { try { return decodeURIComponent(x.replace(/\+/g, ' ')); } catch (ex) { return x; } };
+    out[dec(i < 0 ? kv : kv.slice(0, i))] = i < 0 ? '' : dec(kv.slice(i + 1));
+  });
+  return out;
+}
+// 查詢結果 → 跟付款通知一樣的欄位，給 ecpayNotifyStatus 用。TradeStatus 1 = 已付款；其他回傳 null（還沒付）
+function queryToPayment(q) {
+  if (String(q.TradeStatus) !== '1') return null;
+  return {
+    MerchantID: q.MerchantID, MerchantTradeNo: q.MerchantTradeNo, CustomField1: q.CustomField1, TradeNo: q.TradeNo,
+    TradeAmt: q.TradeAmt, PaymentDate: q.PaymentDate, PaymentType: q.PaymentType, RtnCode: '1', SimulatePaid: '0',
+  };
+}
+
 /* ---------- 綠界電子發票、超商取貨：純計算 ---------- */
 
 // 超商取貨的收件人姓名，綠界規定：中文 2–5 字或英文 4–10 個字母，不能有數字、符號、空白
@@ -776,6 +808,7 @@ function onEdit() {
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('究喝茶莊')
     .addItem('立刻更新訂購頁', 'refreshCatalog')
+    .addItem('查選取訂單的綠界付款結果', 'menuCheckPayment')
     .addItem('幫選取的訂單開發票', 'menuIssueInvoice')
     .addItem('幫選取的訂單建立超商寄件單', 'menuCreateShipment')
     .addToUi();
@@ -839,6 +872,7 @@ function placeOrder_(body) {
     if (priced.invoice) sheet.getRange(rowNum, colOf_(sheet, '發票')).setValue(priced.invoice);
     if (priced.cvs) sheet.getRange(rowNum, colOf_(sheet, '物流')).setValue(`待建立｜${priced.cvs.sub}｜${priced.cvs.id}`);
     result = Object.assign({}, priced, { orderNo }, online ? { ecpay: ecpayForm_(orderNo, priced) } : {});
+    if (online) sheet.getRange(rowNum, colOf_(sheet, TRADE_NO_HEADER)).setValue(result.ecpay.fields.MerchantTradeNo);
   } finally {
     lock.releaseLock();
   }
@@ -892,52 +926,106 @@ function ecpayForm_(orderNo, priced) {
 
 // 綠界的通知：驗檢查碼 → 找訂單那一列 → 驗金額 → 改付款狀態。回 1|OK 綠界就不會再重送
 function handleEcpayNotify_(p) {
+  let out;
   try {
     const cfg = ecpayConfig_();
-    if (!cfg) return '0|ECPay not configured';
-    if (p.MerchantID !== cfg.merchantId) return '0|MerchantID mismatch';
-    if (ecpayCheckMac(p, cfg.hashKey, cfg.hashIV, sha256Hex_) !== text_(p.CheckMacValue).toUpperCase()) {
+    if (!cfg) out = '0|ECPay not configured';
+    else if (p.MerchantID !== cfg.merchantId) out = '0|MerchantID mismatch';
+    else if (ecpayCheckMac(p, cfg.hashKey, cfg.hashIV, sha256Hex_) !== text_(p.CheckMacValue).toUpperCase()) {
       console.warn('綠界通知的檢查碼不對', p.MerchantTradeNo);
-      return '0|CheckMacValue Error';
-    }
-    const orderNo = text_(p.CustomField1);
-    if (!/^\d{6}-\d+$/.test(orderNo) || text_(p.MerchantTradeNo).indexOf(`JH${orderNo.replace(/\D/g, '')}`) !== 0) {
-      console.warn('綠界通知對不上訂單編號', p.MerchantTradeNo, orderNo);
-      return '1|OK'; // 不是我們的單，回 OK 讓它別再重送
-    }
-    const sheet = SpreadsheetApp.getActive().getSheetByName(SHEETS.orders);
-    let paidRow = 0;
-    const lock = LockService.getScriptLock();
-    lock.waitLock(10000);
-    try {
-      const last = sheet.getLastRow();
-      const nos = last < 2 ? [] : sheet.getRange(2, 1, last - 1, 1).getValues().map((r) => String(r[0]));
-      const idx = nos.lastIndexOf(orderNo);
-      const rowNum = idx + 2;
-      const row = idx < 0 ? null : (() => {
-        const v = sheet.getRange(rowNum, 1, 1, 15).getValues()[0];
-        return { status: v[3], total: v[14] };
-      })();
-      const r = ecpayNotifyStatus(p, row, cfg.env);
-      if (!r.ok) {
-        console.warn('綠界通知沒記：', r.reason, p.MerchantTradeNo);
-        if (row && r.write) sheet.getRange(rowNum, 4).setValue(`要確認：${r.reason}（綠界 ${text_(p.TradeNo)}）`);
-        return '1|OK';
-      }
-      if (r.status) {
-        sheet.getRange(rowNum, 4).setValue(safeCell_(r.status));
-        // 付款成功 → 開發票、建超商寄件單。測試環境的模擬付款也做，才測得到
-        if (/^已付款/.test(r.status) || (cfg.env === 'stage' && /^(模擬付款|測試付款)/.test(r.status))) paidRow = rowNum;
-      }
-    } finally {
-      lock.releaseLock();
-    }
-    if (paidRow) afterPaid_(sheet, paidRow);
-    return '1|OK';
+      out = '0|CheckMacValue Error';
+    } else out = recordPayment_(p, cfg).reply;
   } catch (ex) {
     console.error(ex);
-    return '0|error';
+    out = '0|error';
   }
+  logEcpay_('付款通知', p, out);
+  return out;
+}
+
+// 檢查碼驗過之後：找訂單那一列 → 驗金額 → 改付款狀態。付款通知和主動查詢都走這裡。回傳 { reply（給綠界的字）, note（給店家看的） }
+function recordPayment_(p, cfg) {
+  const orderNo = text_(p.CustomField1);
+  if (!/^\d{6}-\d+$/.test(orderNo) || text_(p.MerchantTradeNo).indexOf(`JH${orderNo.replace(/\D/g, '')}`) !== 0) {
+    console.warn('綠界通知對不上訂單編號', p.MerchantTradeNo, orderNo);
+    return { reply: '1|OK', note: '對不上訂單編號，沒記' }; // 不是我們的單，回 OK 讓它別再重送
+  }
+  const sheet = SpreadsheetApp.getActive().getSheetByName(SHEETS.orders);
+  let paidRow = 0;
+  let note = '';
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const last = sheet.getLastRow();
+    const nos = last < 2 ? [] : sheet.getRange(2, 1, last - 1, 1).getValues().map((r) => String(r[0]));
+    const idx = nos.lastIndexOf(orderNo);
+    const rowNum = idx + 2;
+    const row = idx < 0 ? null : (() => {
+      const v = sheet.getRange(rowNum, 1, 1, 15).getValues()[0];
+      return { status: v[3], total: v[14] };
+    })();
+    const r = ecpayNotifyStatus(p, row, cfg.env);
+    if (!r.ok) {
+      console.warn('綠界通知沒記：', r.reason, p.MerchantTradeNo);
+      if (row && r.write) sheet.getRange(rowNum, 4).setValue(`要確認：${r.reason}（綠界 ${text_(p.TradeNo)}）`);
+      return { reply: '1|OK', note: `沒記：${r.reason}` };
+    }
+    if (r.status) {
+      sheet.getRange(rowNum, 4).setValue(safeCell_(r.status));
+      note = `訂單 ${orderNo} 付款狀態改成「${r.status}」`;
+      // 付款成功 → 開發票、建超商寄件單。測試環境的模擬付款也做，才測得到
+      if (/^已付款/.test(r.status) || (cfg.env === 'stage' && /^(模擬付款|測試付款)/.test(r.status))) paidRow = rowNum;
+    } else note = `訂單 ${orderNo} 已經記過，不用改`;
+  } finally {
+    lock.releaseLock();
+  }
+  if (paidRow) afterPaid_(sheet, paidRow);
+  return { reply: '1|OK', note };
+}
+
+// 記一列到「綠界紀錄」分頁：什麼時候、哪一張、綠界說什麼、我們怎麼處理。記失敗不影響付款
+function logEcpay_(kind, p, result) {
+  try {
+    const ss = SpreadsheetApp.getActive();
+    let sh = ss.getSheetByName(ECPAY_LOG_SHEET);
+    if (!sh) {
+      sh = ss.insertSheet(ECPAY_LOG_SHEET);
+      sh.appendRow(['時間', '種類', '訂單編號', '綠界交易編號', '結果代碼', '金額', '處理結果']);
+    }
+    sh.appendRow([
+      Utilities.formatDate(new Date(), TIME_ZONE, 'yyyy/MM/dd HH:mm:ss'), kind, text_(p.CustomField1), text_(p.MerchantTradeNo),
+      text_(p.RtnCode || p.TradeStatus), text_(p.TradeAmt), text_(result),
+    ].map(safeCell_));
+  } catch (ex) {
+    console.error(ex);
+  }
+}
+
+// 主動去綠界查一張單的付款結果（付款通知沒進來時用）。回傳給店家看的一句話
+function checkPayment_(sheet, rowNum, tradeNoIn) {
+  const cfg = ecpayConfig_();
+  if (!cfg) return '線上付款還沒設定（指令碼屬性）。';
+  const col = colOf_(sheet, TRADE_NO_HEADER);
+  const tradeNo = text_(tradeNoIn) || text_(sheet.getRange(rowNum, col).getValue());
+  if (!/^JH[0-9A-Z]{6,18}$/.test(tradeNo)) return '這張訂單沒有綠界交易編號。';
+  const fields = ecpayQueryFields(cfg.merchantId, tradeNo, Date.now() / 1000);
+  fields.CheckMacValue = ecpayCheckMac(fields, cfg.hashKey, cfg.hashIV, sha256Hex_);
+  const res = UrlFetchApp.fetch(ECPAY_QUERY[cfg.env], { method: 'post', payload: fields, muteHttpExceptions: true });
+  const q = parseQueryString(res.getContentText());
+  let msg;
+  if (res.getResponseCode() !== 200 || !q.CheckMacValue) msg = `綠界查詢失敗（${res.getResponseCode()}）`;
+  else if (ecpayCheckMac(q, cfg.hashKey, cfg.hashIV, sha256Hex_) !== text_(q.CheckMacValue).toUpperCase()) msg = '綠界回的檢查碼不對，沒記';
+  else if (q.MerchantID !== cfg.merchantId || q.MerchantTradeNo !== tradeNo) msg = '綠界回的不是這張單，沒記';
+  else {
+    const pay = queryToPayment(q);
+    if (!pay) msg = `綠界說還沒付款（狀態 ${text_(q.TradeStatus)}）`;
+    else {
+      if (!text_(sheet.getRange(rowNum, col).getValue())) sheet.getRange(rowNum, col).setValue(tradeNo);
+      msg = recordPayment_(pay, cfg).note;
+    }
+  }
+  logEcpay_('主動查詢', Object.assign({ MerchantTradeNo: tradeNo }, q), msg);
+  return msg;
 }
 
 /* ---------- 綠界電子發票、超商取貨：要用到 Apps Script 的部分 ---------- */
@@ -1115,6 +1203,17 @@ function menuOnSelectedOrder_(fn) {
   ui.alert(fn(sheet, rowNum));
 }
 function menuIssueInvoice() { menuOnSelectedOrder_(issueInvoice_); }
+// 沒有記到綠界交易編號的舊單（2026-12-31 以前下的），可以貼綠界付款通知信裡的「訂單編號」（JH 開頭）
+function menuCheckPayment() {
+  menuOnSelectedOrder_((sheet, rowNum) => {
+    const has = text_(sheet.getRange(rowNum, colOf_(sheet, TRADE_NO_HEADER)).getValue());
+    if (has) return checkPayment_(sheet, rowNum);
+    const ui = SpreadsheetApp.getUi();
+    const a = ui.prompt('這張單沒記到綠界交易編號', '請貼上綠界付款通知信裡的訂單編號（JH 開頭）：', ui.ButtonSet.OK_CANCEL);
+    if (a.getSelectedButton() !== ui.Button.OK) return '沒有查。';
+    return checkPayment_(sheet, rowNum, text_(a.getResponseText()).toUpperCase());
+  });
+}
 function menuCreateShipment() { menuOnSelectedOrder_(createShipment_); }
 
 /* 超商門市地圖。綠界的地圖要用 POST 打開，LINE 裡沒辦法直接 POST 出去，所以：
