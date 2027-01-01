@@ -20,6 +20,7 @@ class Sheet {
   getLastRow() { return this.rows.length; }
   getLastColumn() { return Math.max(...this.rows.map((r) => r.length)); }
   getDataRange() { return this.getRange(1, 1, this.getLastRow(), this.getLastColumn()); }
+  deleteRows(start, n) { this.rows.splice(start - 1, n); }
   appendRow(r) { this.rows.push(r.map((v) => (typeof v === 'string' && v[0] === "'" ? { text: v.slice(1) } : v))); }
   getRange(r, c, h = 1, w = 1) {
     const s = this;
@@ -46,7 +47,7 @@ function world(env) {
   const stat = { lineCalls: 0 };
   const g = {
     console: { log() {}, warn() {}, error(e) { stat.error = e; } },
-    SpreadsheetApp: { getActive: () => ({ getSheetByName: (n) => sheets[n] || null }), getUi() { throw new Error('no ui'); } },
+    SpreadsheetApp: { getActive: () => ({ getSheetByName: (n) => sheets[n] || null, insertSheet: (n) => (sheets[n] = new Sheet([])) }), getUi() { throw new Error('no ui'); } },
     PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] || null }) },
     CacheService: { getScriptCache: () => ({ get: (k) => cache[k] || null, put: (k, v) => { cache[k] = v; }, remove: (k) => { delete cache[k]; } }) },
     LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
@@ -165,6 +166,16 @@ test('公開的茶單：不帶哪一列填錯的提醒，也讀不到訂單', ()
 });
 test('太大的資料：不收', () => {
   assert.strictEqual(world('prod').post('x'.repeat(40000)).ok, false);
+});
+test('一直送假的付款通知：「綠界紀錄」不會無限變大，每格最多 200 字', () => {
+  const w = world('prod');
+  for (let i = 0; i < 3000; i++) w.ctx.doPost({ parameter: { MerchantID: '3000000', CheckMacValue: 'X', CustomField1: 'x'.repeat(40000) } });
+  const log = w.sheets['綠界紀錄'];
+  assert.ok(log, '要有「綠界紀錄」分頁');
+  assert.ok(log.rows.length <= 1001, `列數 ${log.rows.length}`);
+  assert.strictEqual(log.rows[0][0], '時間');
+  assert.ok(log.rows.slice(1).every((r) => r.every((v) => String(v && v.text !== undefined ? v.text : v).length <= 200)));
+  assert.strictEqual(w.stat.error, undefined);
 });
 if (failed) { console.log(`\n${failed} 項沒過`); process.exit(1); }
 console.log('\n資安測試都通過');

@@ -54,7 +54,8 @@ const ECPAY_QUERY = {
   prod: 'https://payment.ecpay.com.tw/Cashier/QueryTradeInfo/V5',
 };
 const TRADE_NO_HEADER = '綠界交易編號'; // 訂單分頁自動加的欄：送去綠界的 MerchantTradeNo，查詢要用
-const ECPAY_LOG_SHEET = '綠界紀錄'; // 每次收到綠界付款通知、每次主動查詢，都記一列（2026-12-31 加，查通知有沒有進來）
+const ECPAY_LOG_SHEET = '綠界紀錄';
+const ECPAY_LOG_MAX_ROWS = 1000; // 「綠界紀錄」超過這麼多列，就刪掉最舊的一半 // 每次收到綠界付款通知、每次主動查詢，都記一列（2026-12-31 加，查通知有沒有進來）
 
 // 客人在綠界付完款按「返回商店」回到的地方（LINE 裡的訂購頁）。綠界不會在這裡帶付款結果，結果走伺服器通知
 const SHOP_BACK_URL = 'https://liff.line.me/2013072331-6jA0VJF6';
@@ -992,10 +993,12 @@ function logEcpay_(kind, p, result) {
       sh = ss.insertSheet(ECPAY_LOG_SHEET);
       sh.appendRow(['時間', '種類', '訂單編號', '綠界交易編號', '結果代碼', '金額', '處理結果']);
     }
+    // 誰都能送假通知進來，所以每格最多留 200 個字、整頁只留最近 500 到 1000 列，免得有人把試算表塞爆
+    if (sh.getLastRow() > ECPAY_LOG_MAX_ROWS) sh.deleteRows(2, ECPAY_LOG_MAX_ROWS / 2);
     sh.appendRow([
       Utilities.formatDate(new Date(), TIME_ZONE, 'yyyy/MM/dd HH:mm:ss'), kind, text_(p.CustomField1), text_(p.MerchantTradeNo),
       text_(p.RtnCode || p.TradeStatus), text_(p.TradeAmt), text_(result),
-    ].map(safeCell_));
+    ].map((v) => safeCell_(text_(v).slice(0, 200))));
   } catch (ex) {
     console.error(ex);
   }
